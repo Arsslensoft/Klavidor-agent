@@ -22,7 +22,7 @@ The full licence texts are in `LICENSES/`.
 
 ## Building
 
-The runner takes `kemlock-crypto` from a Klavidor-Server checkout at `../wt/agent-server` (branch `feat/agent-access`), next to this repository. CI pins the commit it uses in `.github/workflows/ci.yml` (`SERVER_REF`).
+The runner takes `kemlock-crypto` from a Klavidor-Server checkout at `../wt/agent-server` (on `main`), next to this repository. CI pins the commit it uses in `.github/workflows/ci.yml` (`SERVER_REF`).
 
 ```bash
 git clone -b feat/agent-access https://github.com/Arsslensoft/Klavidor-Server.git ../wt/agent-server
