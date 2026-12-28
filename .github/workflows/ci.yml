@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Klavidor-Server, feat/agent-access: the commit that holds kemlock-crypto's agent1 module.
-  SERVER_REF: ca0ef08e288a30bde46103af7926111abe7dceec
+  # Klavidor-Server, main: the commit that holds kemlock-crypto's agent1 module.
+  SERVER_REF: 4ce6fb2a6c329bd8cea25d4b48f76c3063f2d810
 
 jobs:
   clippy:
