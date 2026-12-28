@@ -1,0 +1,24 @@
+[package]
+name = "klavidor-agent-testkit"
+description = "Apache-2.0 zero-AGPL in-process fake ipc1 runner, programmable approver, and CanaryScanner for testing Klavidor Agent Access SDK integrations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+hex.workspace = true
+klavidor-agent-client.workspace = true
+klavidor-agent-ipc.workspace = true
+klavidor-agent-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

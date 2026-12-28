@@ -1,0 +1,7 @@
+GNU AFFERO GENERAL PUBLIC LICENSE, Version 3, 19 November 2007 (AGPL-3.0-only)
+https://www.gnu.org/licenses/agpl-3.0.txt
+
+Applies to:
+- crates/klavidor-agentd
+- crates/klavidor-agent
+- systemd/

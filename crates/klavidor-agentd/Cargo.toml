@@ -1,0 +1,49 @@
+[package]
+name = "klavidor-agentd"
+description = "AGPL-3.0-only privilege-separated runner daemon for Klavidor Agent Access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+aho-corasick.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+kemlock-crypto.workspace = true
+klavidor-agent-ipc.workspace = true
+klavidor-agent-policy.workspace = true
+libc.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+klavidor-agent-client.workspace = true
+klavidor-agent-testkit = { path = "../klavidor-agent-testkit" }
+
+[lints]
+workspace = true

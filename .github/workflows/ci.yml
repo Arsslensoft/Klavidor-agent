@@ -1,0 +1,81 @@
+name: ci
+
+# Rust workspace, TypeScript SDK and Python SDK. The runner takes kemlock-crypto from
+# ../wt/agent-server (Cargo.toml), so each job checks this repository and the pinned
+# Klavidor-Server commit out side by side in that layout. The SDK tests drive the compiled runner,
+# so they run in the job that builds it.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Klavidor-Server, feat/agent-access: the commit that holds kemlock-crypto's agent1 module.
+  SERVER_REF: ca0ef08e288a30bde46103af7926111abe7dceec
+
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: klavidor-agent
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: klavidor-agent
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Arsslensoft/Klavidor-Server
+          ref: ${{ env.SERVER_REF }}
+          path: wt/agent-server
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: klavidor-agent
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: klavidor-agent
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: klavidor-agent
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: Arsslensoft/Klavidor-Server
+          ref: ${{ env.SERVER_REF }}
+          path: wt/agent-server
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: klavidor-agent
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked --package klavidor-agent
+      - name: TypeScript SDK
+        working-directory: klavidor-agent/sdk/ts
+        run: npm test
+      - name: Python SDK
+        working-directory: klavidor-agent/sdk/python
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet '.[dev,httpx,requests]'
+          "$RUNNER_TEMP/venv/bin/python" -m pytest

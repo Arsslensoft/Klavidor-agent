@@ -1,0 +1,19 @@
+[package]
+name = "klavidor-agent-client"
+description = "Apache-2.0 zero-secret Rust client SDK for Klavidor Agent Access (links zero vault or crypto secret types)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+klavidor-agent-ipc.workspace = true
+klavidor-agent-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[Unit]
+Description=Klavidor Agent Class C Isolated Transient Worker (%i)
+Documentation=https://klavidor.app/docs/agent-access
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+MemoryMax=1G
+TasksMax=128
+LimitCORE=0
+StandardInput=null
+Environment=CI=1
+Environment=PYTHONSAFEPATH=1
+Environment=GIT_CONFIG_NOSYSTEM=1
+Environment=GIT_CONFIG_GLOBAL=/dev/null
+Environment=NPM_CONFIG_USERCONFIG=/dev/null

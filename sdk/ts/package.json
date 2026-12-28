@@ -1,0 +1,17 @@
+{
+  "name": "@klavidor/agent",
+  "version": "0.1.0",
+  "description": "Apache-2.0 zero-secret TypeScript/Node client SDK and agent framework adapters for Klavidor Agent Access",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./adapters": "./src/adapters.ts"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

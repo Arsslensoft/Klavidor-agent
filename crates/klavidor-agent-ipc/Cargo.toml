@@ -1,0 +1,19 @@
+[package]
+name = "klavidor-agent-ipc"
+description = "Streaming binary ipc1 wire framing (0x01 JSON control + 0x02 64KiB raw stream chunks) and fixed error vocabulary for Klavidor Agent Access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+bytes.workspace = true
+klavidor-agent-policy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "klavidor-agent"
+version = "0.1.0"
+description = "Apache-2.0 zero-secret Python client SDK (async + sync, httpx & requests transports, agent framework adapters) for Klavidor Agent Access"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+httpx = ["httpx>=0.27"]
+requests = ["requests>=2.31"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["klavidor_agent*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

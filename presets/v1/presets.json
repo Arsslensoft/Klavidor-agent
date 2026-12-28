@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "id": "github-releases-v1",
+      "label": "GitHub Releases & PR Triage",
+      "class": "B",
+      "hosts": ["api.github.com"],
+      "description": "Read repos and issues/PRs; POST /repos/*/*/releases requires per-call WYSIWYS approval targeting main; GraphQL allowlists addComment & createIssue; SSH/GPG keys and settings blocked."
+    },
+    {
+      "id": "github-read-v1",
+      "label": "GitHub Read-Only",
+      "class": "B",
+      "hosts": ["api.github.com"],
+      "description": "GET/HEAD repository reads and read-only GraphQL queries (max_writes = 0)."
+    },
+    {
+      "id": "linear-triage-v1",
+      "label": "Linear Issue Triage",
+      "class": "B",
+      "hosts": ["api.linear.app"],
+      "description": "GraphQL queries plus issueCreate, commentCreate, and issueUpdate mutations only."
+    },
+    {
+      "id": "stripe-refund-capped-v1",
+      "label": "Stripe Capped Refunds (<= $50 USD)",
+      "class": "B",
+      "hosts": ["api.stripe.com"],
+      "description": "One-shot WYSIWYS form-encoded refunds on /v1/refunds with 1 <= amount <= 5000 cents and currency == usd; payouts and account endpoints blocked."
+    },
+    {
+      "id": "npm-publish-v1",
+      "label": "npm Publish (Scoped)",
+      "class": "B",
+      "hosts": ["registry.npmjs.org"],
+      "description": "One-shot package publish to registry.npmjs.org; token management and user profile endpoints blocked."
+    }
+  ]
+}

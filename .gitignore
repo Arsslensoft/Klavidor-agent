@@ -1,0 +1,32 @@
+# Rust
+/target/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+/sdk/python/build/
+/sdk/python/dist/
+
+# Node
+node_modules/
+/sdk/ts/dist/
+
+# Secrets and local runner state
+.env
+.env.*
+!.env.example
+runner-state.json
+*.sock
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+*.log
+
+# Claude Code local state
+.claude/settings.local.json
+.claude/worktrees/

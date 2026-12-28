@@ -1,0 +1,20 @@
+[package]
+name = "klavidor-agent-policy"
+description = "Declarative policy1 evaluator: REST/path/bodyConstraints (JSON + form), hardened GraphQL AST filter, SSRF/pinnedLocal IP checks, budgets, presets, and CLI profile arg schemas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+ipnet.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

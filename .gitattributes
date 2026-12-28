@@ -1,0 +1,2 @@
+# LF everywhere, even in a checkout with core.autocrlf set.
+* text=auto eol=lf

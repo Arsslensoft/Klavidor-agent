@@ -1,0 +1,37 @@
+[Unit]
+Description=Klavidor Agent Access Runner Daemon (privilege-separated credential broker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=_klavidor-agent
+Group=_klavidor-agent
+ExecStart=/usr/bin/klavidor-agentd --state /var/lib/klavidor-agent/runner-state.json --socket /run/klavidor-agent/agent.sock --strict-mlock
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=klavidor-agent
+RuntimeDirectoryMode=0750
+StateDirectory=klavidor-agent
+StateDirectoryMode=0700
+
+# Process & memory hardening (docs/agent-access.md §9.1)
+LimitCORE=0
+LimitMEMLOCK=16M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+Delegate=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=pid net mnt user
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
