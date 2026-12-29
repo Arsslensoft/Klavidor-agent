@@ -25,7 +25,8 @@ The full licence texts are in `LICENSES/`.
 The runner takes `kemlock-crypto` from a Klavidor-Server checkout at `../wt/agent-server` (on `main`), next to this repository. CI pins the commit it uses in `.github/workflows/ci.yml` (`SERVER_REF`).
 
 ```bash
-git clone -b feat/agent-access https://github.com/Arsslensoft/Klavidor-Server.git ../wt/agent-server
+git clone https://github.com/Arsslensoft/Klavidor-Server.git ../wt/agent-server
+git -C ../wt/agent-server checkout "$(sed -n 's/^ *SERVER_REF: //p' .github/workflows/ci.yml)"
 cargo test --workspace --locked
 cargo build --locked --package klavidor-agent   # the SDK tests drive this binary
 (cd sdk/ts && npm test)
@@ -75,6 +76,10 @@ async with await AsyncKlavidorClient.connect(agent="triage-bot") as klavidor:
                 headers={"Authorization": f"Bearer {h.placeholder_key}"},
             )
 ```
+
+## Security
+
+[THREAT-MODEL.md](THREAT-MODEL.md) says what the runner defends against, and what it does not. Report a vulnerability privately, on this repository's [Security tab](https://github.com/Arsslensoft/Klavidor-agent/security/advisories/new).
 
 ## Specification
 
