@@ -549,7 +549,8 @@ fn collect_files(
 
 /// Executes a validated `AgentProfile` with `env_clear()`, `0700` ephemeral `HOME`/`TMPDIR`,
 /// `/proc/self/fd/<fd>` zero-TOCTOU execution, `process_group(0)`, scrubbed output capture,
-/// timeout, and cgroup v2 teardown (`cgroup.kill = 1`).
+/// timeout, and cgroup v2 teardown (`cgroup.kill = 1`). When `stopped` resolves, the command and
+/// everything it started is killed and the run fails with `Cancelled`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_profile(
     profile: &AgentProfile,
@@ -560,6 +561,7 @@ pub async fn execute_profile(
     standin_replacements: &BTreeMap<String, String>,
     scrubber: &SecretScrubber,
     cgroup: &WorkerCgroup,
+    stopped: impl Future<Output = ()>,
 ) -> Result<(ProfileRunResult, Vec<u8>, Vec<u8>), IpcErrorBody> {
     let argv = profile
         .build_argv(supplied_args)
@@ -699,7 +701,25 @@ pub async fn execute_profile(
     let err_task = tokio::spawn(async move { read_capped_drain(&mut err_pipe, max_out).await });
 
     let timeout = Duration::from_secs(u64::from(profile.timeout_sec));
-    let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+    let waited = tokio::select! {
+        biased;
+        () = stopped => None,
+        waited = tokio::time::timeout(timeout, child.wait()) => Some(waited),
+    };
+    let Some(waited) = waited else {
+        cgroup.kill_and_cleanup(child_pid.map(|p| p as i32));
+        let _ = child.kill().await;
+        out_task.abort();
+        err_task.abort();
+        let _ = tokio::fs::remove_dir_all(&run_tmp).await;
+        return Err(IpcErrorBody {
+            code: ErrorCode::Cancelled,
+            message: "command stopped from the phone".into(),
+            retryable: false,
+            retry_after_sec: None,
+        });
+    };
+    let (exit_code, timed_out) = match waited {
         Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
         Ok(Err(_)) => (-1, false),
         Err(_) => {
@@ -1014,6 +1034,7 @@ mod tests {
                 &BTreeMap::new(),
                 &scrubber,
                 &cg,
+                std::future::pending(),
             )
             .await
             .expect("execute_profile");

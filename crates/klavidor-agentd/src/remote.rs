@@ -24,8 +24,8 @@ use kemlock_crypto::{
     agent1::{
         KEY_BOX_LEN, KxSuite, NOTICE_BODY_CT_LEN, RELEASE_BOX_LEN, REQUEST_BODY_CT_LEN,
         approver::{
-            ApproverSetBody, CapabilityManifestBody, verify_initial_approver_set,
-            verify_next_approver_set,
+            ApproverSetBody, CapabilityManifestBody, open_approver_set_box,
+            verify_initial_approver_set, verify_next_approver_set,
         },
         exec::{
             ActionKind, AgentNoticeBody, AgentReleaseBody, AgentRequestBody, ControlKind,
@@ -44,7 +44,10 @@ use klavidor_agent_ipc::{ErrorCode, GrantDescriptor, IpcErrorBody};
 use klavidor_agent_policy::{GrantPolicy, NarrowedScope, profile::AgentProfile};
 
 use crate::{
-    server::{ApprovalBackend, ApprovalOutcome, ApprovalQuery, grant_to_descriptor},
+    server::{
+        ApprovalBackend, ApprovalOutcome, ApprovalQuery, CommandTarget, PhoneCommand,
+        grant_to_descriptor,
+    },
     slab::SecretSlab,
 };
 
@@ -52,6 +55,11 @@ const UPLOAD_FRAME_VERSION: u8 = 1;
 const MAX_REPLAY_IDS: usize = 2_048;
 const MAX_REFRESH_RESPONSE_BYTES: usize = 16 * 1024;
 const REPLAY_TTL_SECS: i64 = 600;
+/// Hard cap on one inbox answer: far above what the server keeps for a runner.
+const MAX_INBOX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// How long one sign of life from a phone keeps the runner going (Section 3.3).
+const LEASE_SECS: i64 = 7 * 86_400;
+const INBOX_PATH: &str = "/kem/v1/agents/runner/inbox";
 
 /// Generates a fresh `kx1::PrivateKey` using `aws-lc-rs` CSPRNG (zeroized on drop).
 pub fn generate_kx1_keypair() -> Result<kx1::PrivateKey, String> {
@@ -229,6 +237,39 @@ pub fn normalize_dpop_htu(raw_url: &str) -> Result<String, String> {
         (_, Some(p)) => format!(":{p}"),
     };
     Ok(format!("{scheme}://{host}{port_part}{}", parsed.path()))
+}
+
+/// Answer of `GET /kem/v1/agents/runner/inbox`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunnerInbox {
+    #[serde(default)]
+    controls: Vec<InboxControl>,
+    #[serde(default)]
+    approver_updates: Vec<InboxApproverUpdate>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxControl {
+    control_id: uuid::Uuid,
+    control_box: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxApproverUpdate {
+    approver_epoch: u64,
+    #[serde(rename = "box")]
+    box_b64u: String,
+}
+
+/// What one inbox answer came to: what the server has to do, and what can leave the inbox.
+#[derive(Debug, Default)]
+struct InboxOutcome {
+    commands: Vec<PhoneCommand>,
+    finished_controls: Vec<uuid::Uuid>,
+    finished_epochs: Vec<u64>,
 }
 
 struct MutableRemoteState {
@@ -489,6 +530,9 @@ impl RemoteKlavidorApprover {
                 "ApproverSet chain verification failed (rollback or unauthorized signer)"
             })?;
         let epoch = verified.approver_epoch;
+        // A set signed by an enrolled phone is a sign of life too (Section 3.3)
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let refreshed = verified.issued_at.min(now).saturating_add(LEASE_SECS);
         {
             let mut g = self.inner.write().map_err(|_| "lock poisoned")?;
             if g.approver_set_hash != prev_hash {
@@ -497,6 +541,7 @@ impl RemoteKlavidorApprover {
             g.approver_set = Arc::new(verified);
             g.approver_set_hash = next_hash;
             g.approver_set_signed = next_signed.to_vec();
+            g.lease_expires_at = g.lease_expires_at.max(refreshed);
         }
         self.persist_current_state()?;
         Ok(epoch)
@@ -550,14 +595,129 @@ impl RemoteKlavidorApprover {
             record_replay_id(&mut g.consumed_control_ids, cid_hex, now);
 
             if ctrl.control_kind == ControlKind::LeaseRefresh {
-                let refreshed = ctrl.issued_at.saturating_add(7 * 86_400);
+                let refreshed = ctrl.issued_at.saturating_add(LEASE_SECS);
                 if refreshed > g.lease_expires_at {
                     g.lease_expires_at = refreshed;
                 }
             }
         }
-        self.persist_current_state()?;
+        if let Err(e) = self.persist_current_state() {
+            // A Stop works even when the disk doesn't: doing one twice after a restart harms nothing
+            if ctrl.control_kind != ControlKind::AgentStop {
+                return Err(e);
+            }
+            tracing::error!(error = %e, "could not save that a phone's Stop was done");
+        }
         Ok(ctrl)
+    }
+
+    /// Works through one inbox answer: applies the approver updates in order and opens the controls.
+    ///
+    /// A control names the approver epoch it was signed in, and the runner takes only the epoch it is
+    /// at. So the controls are tried before the first update and again after each one: a Stop sent
+    /// just before the phones changed counts as much as one sent just after.
+    async fn process_inbox(&self, inbox: RunnerInbox) -> InboxOutcome {
+        let mut out = InboxOutcome::default();
+        let mut waiting = Vec::new();
+        for control in inbox.controls {
+            let id = control.control_id;
+            let known = self.inner.read().is_ok_and(|g| {
+                g.consumed_control_ids.contains_key(&hex::encode(id.as_bytes()))
+            });
+            match B64U.decode(&control.control_box) {
+                Ok(sealed) if !known => waiting.push((id, sealed)),
+                _ => out.finished_controls.push(id),
+            }
+        }
+        self.open_waiting(&mut waiting, &mut out.commands).await;
+
+        let mut updates = inbox.approver_updates;
+        updates.sort_by_key(|u| u.approver_epoch);
+        for update in updates {
+            if update.approver_epoch <= self.approver_epoch() {
+                // Applied before: it leaves the inbox only once it is surely on disk, or a restart
+                // would miss a link of the chain
+                if self.persist_current_state().is_ok() {
+                    out.finished_epochs.push(update.approver_epoch);
+                }
+                continue;
+            }
+            if let Err(e) = self.apply_approver_update(&update).await {
+                tracing::warn!(epoch = update.approver_epoch, error = %e, "approver update not applied");
+                // What the next phone signed can't be judged yet: it stays in the inbox
+                return out;
+            }
+            self.open_waiting(&mut waiting, &mut out.commands).await;
+        }
+        for (id, _) in waiting {
+            tracing::warn!(control = %id, "dropped a control that no enrolled phone signed for now");
+            out.finished_controls.push(id);
+        }
+        out
+    }
+
+    /// Opens every control of `waiting` that verifies now, and leaves the others there.
+    async fn open_waiting(
+        &self,
+        waiting: &mut Vec<(uuid::Uuid, Vec<u8>)>,
+        commands: &mut Vec<PhoneCommand>,
+    ) {
+        for (id, sealed) in std::mem::take(waiting) {
+            match self.open_control_box(id.as_bytes(), &sealed).await {
+                Ok(control) => commands.extend(command_of(&control)),
+                Err(_) => waiting.push((id, sealed)),
+            }
+        }
+    }
+
+    fn approver_epoch(&self) -> u64 {
+        self.inner
+            .read()
+            .map(|g| g.approver_set.approver_epoch)
+            .unwrap_or(0)
+    }
+
+    async fn apply_approver_update(&self, update: &InboxApproverUpdate) -> Result<(), String> {
+        let sealed = B64U
+            .decode(&update.box_b64u)
+            .map_err(|_| "not base64url".to_owned())?;
+        let signed = open_approver_set_box(
+            &self.runner_kx,
+            &self.account_id,
+            &self.runner_id,
+            update.approver_epoch,
+            &sealed,
+        )
+        .map_err(|_| "the box does not open".to_owned())?;
+        let epoch = self.approver_epoch();
+        match self.apply_approver_set_update(&signed).await {
+            // In use, though not on disk yet: the next look at the inbox saves it
+            Err(e) if self.approver_epoch() > epoch => {
+                tracing::error!(error = %e, "could not save an approver update");
+                Ok(())
+            }
+            other => other.map(|_| ()),
+        }
+    }
+
+    /// Takes what is done out of the server's inbox. What fails is listed, and dropped, next time.
+    async fn empty_inbox(&self, out: &InboxOutcome) {
+        let controls = out
+            .finished_controls
+            .iter()
+            .map(|id| format!("{INBOX_PATH}/controls/{id}"));
+        let epochs = out
+            .finished_epochs
+            .iter()
+            .map(|epoch| format!("{INBOX_PATH}/approvers/{epoch}"));
+        for path in controls.chain(epochs) {
+            let sent = self
+                .dpop_bytes_request(reqwest::Method::DELETE, &path, None)
+                .await;
+            if sent.is_err() {
+                return;
+            }
+        }
     }
 
     /// Sends a constant-size binary `AgentNoticeUploadFrame` (`application/octet-stream`) to
@@ -788,6 +948,31 @@ impl ApprovalBackend for RemoteKlavidorApprover {
             .unwrap_or(true) // Fail CLOSED if lock poisoned!
     }
 
+    fn poll_phone_commands(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<PhoneCommand>, IpcErrorBody>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let resp = self
+                .dpop_bytes_request(reqwest::Method::GET, INBOX_PATH, None)
+                .await?;
+            if !resp.status().is_success() {
+                return Err(offline_err("server refused the runner's inbox"));
+            }
+            let raw = read_bounded_reqwest_body(resp, MAX_INBOX_RESPONSE_BYTES).await?;
+            let inbox: RunnerInbox =
+                serde_json::from_slice(&raw).map_err(|_| internal_err("malformed runner inbox"))?;
+            let out = self.process_inbox(inbox).await;
+            // A Stop is acted on before anything is said back: the server lists it once more, and
+            // it leaves the inbox then
+            if out.commands.is_empty() {
+                self.empty_inbox(&out).await;
+            }
+            Ok(out.commands)
+        })
+    }
+
     fn approve(
         &self,
         slab: &Arc<SecretSlab>,
@@ -871,7 +1056,7 @@ impl ApprovalBackend for RemoteKlavidorApprover {
                 .collect();
 
             // Deterministic 16-byte IDs derived from real agent & connection identifiers!
-            let agent_id_bytes = deterministic_id(b"klavidor/v1/agent-slug", &query.agent_id);
+            let agent_id_bytes = agent_wire_id(&query.agent_id);
             let conn_id_bytes = uuid::Uuid::parse_str(&query.connection_id)
                 .map(|u| *u.as_bytes())
                 .unwrap_or_else(|_| deterministic_id(b"klavidor/v1/conn-id", &query.connection_id));
@@ -1004,7 +1189,7 @@ impl ApprovalBackend for RemoteKlavidorApprover {
                     return Err(internal_err("duplicate request_id rejected"));
                 }
                 record_replay_id(&mut g.consumed_request_ids, req_id_hex, now_after);
-                let refreshed = rel.issued_at.saturating_add(7 * 86_400);
+                let refreshed = rel.issued_at.saturating_add(LEASE_SECS);
                 if refreshed > g.lease_expires_at {
                     g.lease_expires_at = refreshed;
                 }
@@ -1235,6 +1420,26 @@ fn newest_replay_ids(map: &HashMap<String, i64>, limit: usize) -> Vec<String> {
     items.into_iter().take(limit).map(|(k, _)| k.clone()).collect()
 }
 
+/// What the server has to do for a verified control. A lease refresh is done by opening it.
+fn command_of(control: &RunnerControlBody) -> Option<PhoneCommand> {
+    let target = match control.target_scope {
+        0x00 => CommandTarget::Everything,
+        0x01 => CommandTarget::Agent(control.target_id),
+        0x02 => CommandTarget::Request(control.target_id),
+        _ => return None,
+    };
+    match control.control_kind {
+        ControlKind::AgentStop => Some(PhoneCommand::Stop(target)),
+        ControlKind::AgentUnpause => Some(PhoneCommand::Unpause(target)),
+        ControlKind::LeaseRefresh => None,
+    }
+}
+
+/// The `agent_id` of an agent slug in every signed request, and so in a phone's Stop and Unpause.
+pub fn agent_wire_id(slug: &str) -> [u8; 16] {
+    deterministic_id(b"klavidor/v1/agent-slug", slug)
+}
+
 fn deterministic_id(domain: &[u8], label: &str) -> [u8; 16] {
     let mut h = Sha256::new();
     h.update(domain);
@@ -1445,6 +1650,7 @@ fn offline_err(msg: &str) -> IpcErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kemlock_crypto::agent1::exec::ControlSignerKey;
 
     #[test]
     fn dpop_signer_normalizes_htu_and_produces_valid_jkt_and_jwt() {
@@ -1496,6 +1702,22 @@ mod tests {
         agent_grant_map: BTreeMap<String, Vec<String>>,
         grants: Vec<GrantPolicy>,
     ) -> RunnerStateFile {
+        make_test_pairing(agent_grant_map, grants).state
+    }
+
+    /// A paired runner's state, with the phone's side of the pairing.
+    struct TestPairing {
+        state: RunnerStateFile,
+        approver_set: ApproverSetBody,
+        approver_sk: SigSigningKey,
+        lease_sk: SigSigningKey,
+        runner_kx_pk: kx1::PublicKey,
+    }
+
+    fn make_test_pairing(
+        agent_grant_map: BTreeMap<String, Vec<String>>,
+        grants: Vec<GrantPolicy>,
+    ) -> TestPairing {
         use kemlock_crypto::agent1::approver::ApproverEntry;
         let phone_sk = SigSigningKey::generate(SigSuite::Sig2);
         let lease_sk = SigSigningKey::generate(SigSuite::Sig2);
@@ -1528,7 +1750,8 @@ mod tests {
             issued_at: 1_800_000_000,
         };
         let aset_signed = aset.sign(&phone_sk).expect("sign aset");
-        RunnerStateFile {
+        let runner_kx_pk = runner_kx.public_key().expect("rkpk");
+        let state = RunnerStateFile {
             server_origin: "https://vault.example.com".into(),
             account_id_hex: hex::encode(account_id),
             runner_id_hex: hex::encode([0x44u8; 16]),
@@ -1547,6 +1770,13 @@ mod tests {
             agent_grant_map,
             grants,
             profiles: vec![],
+        };
+        TestPairing {
+            state,
+            approver_set: aset,
+            approver_sk: phone_sk,
+            lease_sk,
+            runner_kx_pk,
         }
     }
 
@@ -1589,6 +1819,270 @@ mod tests {
         assert!(wild_approver.get_grant("any-agent", "github").is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A loaded runner in its own folder, and the phone it is paired with.
+    struct PairedRunner {
+        dir: PathBuf,
+        pairing: TestPairing,
+        runner: Arc<RemoteKlavidorApprover>,
+    }
+
+    impl PairedRunner {
+        fn with_origin(origin: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("klv-inbox-test-{}", uuid::Uuid::new_v4().simple()));
+            let mut pairing = make_test_pairing(BTreeMap::new(), vec![]);
+            pairing.state.server_origin = origin.into();
+            let path = dir.join("runner-state.json");
+            RemoteKlavidorApprover::save_state_file(&path, &pairing.state).expect("save");
+            let runner = RemoteKlavidorApprover::load(&path).expect("load");
+            PairedRunner { dir, pairing, runner }
+        }
+
+        fn new() -> Self {
+            Self::with_origin("https://vault.example.com")
+        }
+
+        fn lease(&self) -> i64 {
+            self.runner.inner.read().expect("state").lease_expires_at
+        }
+
+        /// A control as the phone seals it, signed by `key` in the approver set `set`.
+        fn control(
+            &self,
+            set: &ApproverSetBody,
+            kind: ControlKind,
+            key: (ControlSignerKey, &SigSigningKey),
+            target: (u8, [u8; 16]),
+        ) -> InboxControl {
+            let id = uuid::Uuid::new_v4();
+            let body = RunnerControlBody {
+                sig_suite: SigSuite::Sig2,
+                account_id: set.account_id,
+                runner_id: [0x44u8; 16],
+                approver_id: set.signer_approver_id,
+                approver_epoch: set.approver_epoch,
+                control_id: *id.as_bytes(),
+                control_kind: kind,
+                signer_key_kind: key.0,
+                target_scope: target.0,
+                target_id: target.1,
+                reason_code: 1,
+                issued_at: time::OffsetDateTime::now_utc().unix_timestamp(),
+            };
+            let sealed = body.seal(key.1, &self.pairing.runner_kx_pk).expect("seal");
+            InboxControl { control_id: id, control_box: B64U.encode(sealed) }
+        }
+
+        fn stop(&self, target: (u8, [u8; 16])) -> InboxControl {
+            self.control(
+                &self.pairing.approver_set,
+                ControlKind::AgentStop,
+                (ControlSignerKey::LeaseSig, &self.pairing.lease_sk),
+                target,
+            )
+        }
+
+        /// The next approver set of the chain, and the update the server queues for it.
+        fn next_set(&self) -> (ApproverSetBody, InboxApproverUpdate) {
+            let mut next = self.pairing.approver_set.clone();
+            next.approver_epoch += 1;
+            next.prev_approver_set_hash = self.pairing.approver_set.body_hash().expect("hash");
+            next.issued_at = time::OffsetDateTime::now_utc().unix_timestamp();
+            let signed = next.sign(&self.pairing.approver_sk).expect("sign");
+            let boxed = kemlock_crypto::agent1::approver::seal_approver_set_box(
+                &self.pairing.runner_kx_pk,
+                &next.account_id,
+                &[0x44u8; 16],
+                next.approver_epoch,
+                &signed,
+            )
+            .expect("seal set");
+            let update = InboxApproverUpdate {
+                approver_epoch: next.approver_epoch,
+                box_b64u: B64U.encode(boxed),
+            };
+            (next, update)
+        }
+    }
+
+    impl Drop for PairedRunner {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn inbox(controls: Vec<InboxControl>, approver_updates: Vec<InboxApproverUpdate>) -> RunnerInbox {
+        RunnerInbox { controls, approver_updates }
+    }
+
+    #[tokio::test]
+    async fn a_phones_stop_and_unpause_become_commands_in_order() {
+        let p = PairedRunner::new();
+        let agent = agent_wire_id("release-bot");
+        let request = [0x77u8; 16];
+        let unpause = p.control(
+            &p.pairing.approver_set,
+            ControlKind::AgentUnpause,
+            (ControlSignerKey::ApproverSig, &p.pairing.approver_sk),
+            (1, agent),
+        );
+        let out = p
+            .runner
+            .process_inbox(inbox(
+                vec![p.stop((0, [0; 16])), p.stop((1, agent)), p.stop((2, request)), unpause],
+                vec![],
+            ))
+            .await;
+        assert_eq!(
+            out.commands,
+            vec![
+                PhoneCommand::Stop(CommandTarget::Everything),
+                PhoneCommand::Stop(CommandTarget::Agent(agent)),
+                PhoneCommand::Stop(CommandTarget::Request(request)),
+                PhoneCommand::Unpause(CommandTarget::Agent(agent)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_control_is_done_once_even_after_a_restart() {
+        let p = PairedRunner::new();
+        let stop = p.stop((0, [0; 16]));
+        let again = InboxControl { control_id: stop.control_id, control_box: stop.control_box.clone() };
+        let after = InboxControl { control_id: stop.control_id, control_box: stop.control_box.clone() };
+        let id = stop.control_id;
+        let first = p.runner.process_inbox(inbox(vec![stop], vec![])).await;
+        assert_eq!(first.commands.len(), 1);
+        let second = p.runner.process_inbox(inbox(vec![again], vec![])).await;
+        assert!(second.commands.is_empty(), "a control the server lists again is not new");
+        assert_eq!(second.finished_controls, vec![id], "and it can leave the inbox");
+
+        let restarted = RemoteKlavidorApprover::load(p.runner.state_path()).expect("reload");
+        assert!(restarted.process_inbox(inbox(vec![after], vec![])).await.commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_control_no_phone_signed_does_nothing_and_leaves_the_inbox() {
+        let p = PairedRunner::new();
+        let stranger = SigSigningKey::generate(SigSuite::Sig2);
+        let forged = p.control(
+            &p.pairing.approver_set,
+            ControlKind::AgentStop,
+            (ControlSignerKey::LeaseSig, &stranger),
+            (0, [0; 16]),
+        );
+        let id = forged.control_id;
+        let out = p.runner.process_inbox(inbox(vec![forged], vec![])).await;
+        assert!(out.commands.is_empty());
+        assert_eq!(out.finished_controls, vec![id]);
+    }
+
+    #[tokio::test]
+    async fn a_lease_refresh_extends_the_lease_and_stops_nothing() {
+        let p = PairedRunner::new();
+        let before = p.lease();
+        let refresh = p.control(
+            &p.pairing.approver_set,
+            ControlKind::LeaseRefresh,
+            (ControlSignerKey::LeaseSig, &p.pairing.lease_sk),
+            (0, [0; 16]),
+        );
+        let out = p.runner.process_inbox(inbox(vec![refresh], vec![])).await;
+        assert!(out.commands.is_empty());
+        assert!(p.lease() >= before + 6 * 86_400, "seven days from now, not one hour");
+    }
+
+    #[tokio::test]
+    async fn stops_signed_before_and_after_an_approver_change_both_count() {
+        let p = PairedRunner::new();
+        let (next, update) = p.next_set();
+        let old = p.stop((1, [1; 16]));
+        let new = p.control(
+            &next,
+            ControlKind::AgentStop,
+            (ControlSignerKey::LeaseSig, &p.pairing.lease_sk),
+            (1, [2; 16]),
+        );
+        let out = p.runner.process_inbox(inbox(vec![new, old], vec![update])).await;
+        assert_eq!(
+            out.commands,
+            vec![
+                PhoneCommand::Stop(CommandTarget::Agent([1; 16])),
+                PhoneCommand::Stop(CommandTarget::Agent([2; 16])),
+            ]
+        );
+        assert!(p.lease() > time::OffsetDateTime::now_utc().unix_timestamp() + 6 * 86_400);
+
+        // The update stays in the inbox until it is on disk, then it can go
+        let (_, seen_again) = p.next_set();
+        let later = p.runner.process_inbox(inbox(vec![], vec![seen_again])).await;
+        assert_eq!(later.finished_epochs, vec![2]);
+        let restarted = RemoteKlavidorApprover::load(p.runner.state_path()).expect("reload");
+        assert_eq!(restarted.inner.read().expect("state").approver_set.approver_epoch, 2);
+    }
+
+    #[tokio::test]
+    async fn an_approver_update_that_skips_an_epoch_changes_nothing() {
+        let p = PairedRunner::new();
+        let (_, mut update) = p.next_set();
+        update.approver_epoch = 3;
+        let out = p.runner.process_inbox(inbox(vec![], vec![update])).await;
+        assert!(out.finished_epochs.is_empty());
+        assert_eq!(p.runner.inner.read().expect("state").approver_set.approver_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn the_inbox_is_fetched_acted_on_and_emptied_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let p = PairedRunner::with_origin(&origin);
+        let stop = p.stop((0, [0; 16]));
+        let id = stop.control_id;
+        let answer = json!({
+            "controls": [{
+                "controlId": id, "controlBox": stop.control_box, "createdAt": 1_800_000_000
+            }],
+            "approverUpdates": [],
+        })
+        .to_string();
+        let seen = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_owned();
+                let reply = if line.starts_with("GET ") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                } else {
+                    "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".into()
+                };
+                log.lock().expect("log").push(line);
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let first = p.runner.poll_phone_commands().await.expect("poll");
+        assert_eq!(first, vec![PhoneCommand::Stop(CommandTarget::Everything)]);
+        assert_eq!(seen.lock().expect("log").len(), 1, "the Stop is not held up by its receipt");
+        assert!(p.runner.poll_phone_commands().await.expect("poll").is_empty());
+        assert_eq!(
+            *seen.lock().expect("log"),
+            vec![
+                "GET /kem/v1/agents/runner/inbox HTTP/1.1".to_owned(),
+                "GET /kem/v1/agents/runner/inbox HTTP/1.1".to_owned(),
+                format!("DELETE /kem/v1/agents/runner/inbox/controls/{id} HTTP/1.1"),
+            ]
+        );
     }
 
     #[test]

@@ -28,7 +28,10 @@ use klavidor_agent_policy::{
     profile::{AgentProfile, ArgSchemaItem, ArgType, ExecutableSpec, WorkingDirSpec},
 };
 use klavidor_agent_testkit::CanaryScanner;
-use klavidor_agentd::server::{AgentRunnerServer, DevMockApprover, MockDecisionMode};
+use klavidor_agentd::remote::agent_wire_id;
+use klavidor_agentd::server::{
+    AgentRunnerServer, CommandTarget, DevMockApprover, MockDecisionMode, PhoneCommand,
+};
 
 const CANARY_GH: &[u8] = b"ghp_KlavidorCanaryToken_X9zQ4mN7pL2vR8wK";
 const CANARY_STRIPE: &[u8] = b"sk_live_KlavidorStripeCanary_9944112233";
@@ -942,4 +945,184 @@ async fn ka_m07_per_pid_connection_cap_rejects_excess_without_starving_global_sl
     tokio::time::sleep(Duration::from_millis(50)).await;
     let recovered = runner.connect("bot-recovered").await;
     assert_eq!(recovered.hello().agent_id, "bot-recovered");
+}
+
+/// A runner with the GitHub grant, for the commands a phone sends.
+async fn runner_with_github() -> DaemonHarness {
+    let runner = DaemonHarness::start(false, None).await;
+    runner.approver.add_grant_sync(
+        presets::builtin_preset("github-releases-v1", "github").expect("preset"),
+        CANARY_GH.to_vec(),
+        None,
+    );
+    runner
+}
+
+impl DaemonHarness {
+    async fn phone(&self, command: PhoneCommand) {
+        self.approver.send_phone_command_sync(command);
+        self.server.poll_phone().await.expect("poll");
+    }
+}
+
+fn is_cancelled(err: &ClientError) -> bool {
+    matches!(err, ClientError::Broker(b) if b.code == ErrorCode::Cancelled)
+}
+
+#[tokio::test]
+async fn a_phones_stop_closes_the_sessions_it_names_and_no_others() {
+    let runner = runner_with_github().await;
+    let one = runner.connect("one").await;
+    let two = runner.connect("two").await;
+    let _h1 = one.http("github", "Session one", Some(300)).await.expect("open");
+    let _h2 = two.http("github", "Session two", Some(300)).await.expect("open");
+
+    runner
+        .phone(PhoneCommand::Stop(CommandTarget::Agent(agent_wire_id("one"))))
+        .await;
+    assert_eq!(one.stop_count(None).await.expect("count"), 0, "closed from the phone");
+    assert_eq!(two.stop_count(None).await.expect("count"), 1, "another agent's stays open");
+    assert!(runner.server.audit_records().await.iter().any(|r| r.outcome == "stopped_remote"));
+
+    let _h3 = one.http("github", "Session three", Some(300)).await.expect("open");
+    let _h4 = two.http("github", "Session four", Some(300)).await.expect("open");
+    runner.phone(PhoneCommand::Stop(CommandTarget::Everything)).await;
+    assert_eq!(one.stop_count(None).await.expect("count"), 0);
+    assert_eq!(two.stop_count(None).await.expect("count"), 0);
+}
+
+#[tokio::test]
+async fn a_phones_stop_can_name_the_request_that_opened_a_session() {
+    let runner = runner_with_github().await;
+    let client = runner.connect("one").await;
+    let mut ids = Vec::new();
+    for reason in ["First", "Second"] {
+        let pending = client.http_open_async("github", reason, Some(300)).await.expect("open");
+        client.request_status(&pending.request_id, 2_000).await.expect("status");
+        ids.push(uuid::Uuid::parse_str(&pending.request_id).expect("uuid"));
+    }
+    runner
+        .phone(PhoneCommand::Stop(CommandTarget::Request(*ids[0].as_bytes())))
+        .await;
+    assert_eq!(client.stop_count(None).await.expect("count"), 1, "only the first is closed");
+}
+
+#[tokio::test]
+async fn a_phones_stop_ends_a_request_that_waits_for_approval() {
+    let runner = runner_with_github().await;
+    runner.approver.set_mode_sync(MockDecisionMode::DelayMs(20_000));
+    let waiting = runner.connect("one").await;
+    let detached = runner.connect("one").await;
+    let started = Instant::now();
+    let blocked = tokio::spawn(async move {
+        waiting.http("github", "Waits for the phone", Some(300)).await.err()
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let pending = detached
+        .http_open_async("github", "Queued behind it", Some(300))
+        .await
+        .expect("pending");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    runner.phone(PhoneCommand::Stop(CommandTarget::Everything)).await;
+    let err = blocked.await.expect("join").expect("must not open");
+    assert!(is_cancelled(&err), "{err:?}");
+    let err = detached
+        .request_status(&pending.request_id, 5_000)
+        .await
+        .expect_err("the queued one ends too");
+    assert!(is_cancelled(&err), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(10), "long before the approval");
+}
+
+#[tokio::test]
+async fn a_phones_stop_kills_a_running_command() {
+    let runner = runner_with_github().await;
+    let work_dir =
+        std::env::temp_dir().join(format!("klv-prof-stop-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&work_dir).expect("mkdir");
+    runner.approver.add_profile_sync(AgentProfile {
+        schema: "policy1-profile".into(),
+        version: 1,
+        profile_id: "github".into(),
+        runner_id: "test".into(),
+        class: SecurityClass::B,
+        approval_mode: ApprovalMode::Once,
+        snapshot_workspace: false,
+        executable: ExecutableSpec {
+            path: "/usr/bin/sleep".into(),
+            sha256: None,
+            require_root_owned: false,
+        },
+        working_dir: WorkingDirSpec {
+            allowed_roots: vec![work_dir.to_string_lossy().into_owned()],
+            forbid_agent_writable: false,
+        },
+        // A length no other test uses, so that the process is found by its arguments
+        fixed_args_prefix: vec!["31.4159".into()],
+        arg_schema: vec![],
+        secret_slots: vec![],
+        env_template: BTreeMap::new(),
+        timeout_sec: 40,
+        max_output_bytes: 4096,
+    });
+    let running = || {
+        std::fs::read_dir("/proc")
+            .expect("proc")
+            .flatten()
+            .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+            .any(|c| c.windows(7).any(|w| w == b"31.4159"))
+    };
+    let client = runner.connect("one").await;
+    let cwd = work_dir.to_string_lossy().into_owned();
+    let run = tokio::spawn(async move {
+        client.run_profile("github", BTreeMap::new(), Some(&cwd), "Sleep").await.err()
+    });
+    for _ in 0..100 {
+        if running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(running(), "the command started");
+
+    let stopped_at = Instant::now();
+    runner.phone(PhoneCommand::Stop(CommandTarget::Everything)).await;
+    let err = run.await.expect("join").expect("must not finish");
+    assert!(is_cancelled(&err), "{err:?}");
+    assert!(stopped_at.elapsed() < Duration::from_secs(10));
+    assert!(!running(), "the process is gone, not only the answer");
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
+#[tokio::test]
+async fn a_phones_unpause_lifts_the_pause_of_the_agent_it_names() {
+    let runner = runner_with_github().await;
+    runner.approver.set_mode_sync(MockDecisionMode::DenyAndPause10m);
+    let client = runner.connect("one").await;
+    client.http("github", "Denied", Some(300)).await.expect_err("denied");
+    runner.approver.set_mode_sync(MockDecisionMode::ApproveAll);
+
+    runner
+        .phone(PhoneCommand::Unpause(CommandTarget::Agent(agent_wire_id("another"))))
+        .await;
+    let err = client.http("github", "Still paused", Some(300)).await.expect_err("paused");
+    assert!(matches!(err, ClientError::Broker(b) if b.code == ErrorCode::Paused));
+
+    runner
+        .phone(PhoneCommand::Unpause(CommandTarget::Agent(agent_wire_id("one"))))
+        .await;
+    client.http("github", "Welcome back", Some(300)).await.expect("unpaused");
+}
+
+#[tokio::test]
+async fn the_runner_looks_for_a_stop_by_itself_while_a_session_is_open() {
+    let runner = runner_with_github().await;
+    let client = runner.connect("one").await;
+    let _handle = client.http("github", "Left running", Some(300)).await.expect("open");
+    runner
+        .approver
+        .send_phone_command_sync(PhoneCommand::Stop(CommandTarget::Everything));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(client.stop_count(None).await.expect("count"), 0);
 }

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, Notify, Semaphore, oneshot};
+use tokio::sync::{Mutex, Notify, Semaphore, broadcast, oneshot};
 
 use klavidor_agent_ipc::{
     BrowserActionResult, BrowserSignInResult, ControlMessage, ErrorCode, GrantDescriptor,
@@ -41,6 +41,7 @@ use crate::{
         execute_profile, hash_workspace_tree, validate_profile_relpath_args, verify_working_dir,
     },
     proxy::generate_standin_token,
+    remote::agent_wire_id,
     scrubber::SecretScrubber,
     slab::{DEFAULT_SLAB_BYTES, SecretSlab, SlabSecret},
 };
@@ -62,6 +63,11 @@ const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// Per-chunk timeout while reading a `bodyStreamId` binary upload stream (`KA-M07`).
 const STREAM_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often the runner looks for a phone's Stop while there is something to stop, or a pause to lift.
+const PHONE_POLL_BUSY: Duration = Duration::from_secs(3);
+/// How often it looks otherwise: for approver updates and lease refreshes.
+const PHONE_POLL_IDLE: Duration = Duration::from_secs(30);
+
 /// Request passed from the runner server to an [`ApprovalBackend`].
 #[derive(Clone, Debug)]
 pub struct ApprovalQuery {
@@ -81,6 +87,33 @@ pub struct ApprovalQuery {
     pub sandbox_verified: bool,
     pub action_payload_kind: u8,
     pub action_payload_bytes: Vec<u8>,
+}
+
+/// What a phone's command is about. The ids are the ones the runner put in its signed requests
+/// (`AgentRequestBody`), so a phone can only name an agent or a request it has seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandTarget {
+    Everything,
+    Agent([u8; 16]),
+    Request([u8; 16]),
+}
+
+impl CommandTarget {
+    fn covers(self, agent: &[u8; 16], request: &[u8; 16]) -> bool {
+        match self {
+            CommandTarget::Everything => true,
+            CommandTarget::Agent(id) => id == *agent,
+            CommandTarget::Request(id) => id == *request,
+        }
+    }
+}
+
+/// A verified `RunnerControl` the server has to act on (Section 5.5). `LeaseRefresh` is not here:
+/// the backend keeps the lease itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneCommand {
+    Stop(CommandTarget),
+    Unpause(CommandTarget),
 }
 
 /// Decision returned by an [`ApprovalBackend`].
@@ -121,6 +154,16 @@ pub trait ApprovalBackend: Send + Sync + core::fmt::Debug {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ApprovalOutcome, IpcErrorBody>> + Send + '_>,
     >;
+
+    /// Fetches and verifies what the phones sent since the last call, in the order to act on it.
+    /// A backend that has no phone behind it has nothing to say.
+    fn poll_phone_commands(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<PhoneCommand>, IpcErrorBody>> + Send + '_>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 pub use ApprovalBackend as RunnerApprovalBackend;
@@ -159,6 +202,7 @@ pub struct DevMockApprover {
     grants: RwLock<HashMap<String, MockGrantEntry>>,
     profiles: RwLock<HashMap<String, AgentProfile>>,
     mode: RwLock<MockDecisionMode>,
+    phone_commands: StdMutex<Vec<PhoneCommand>>,
 }
 
 impl DevMockApprover {
@@ -167,6 +211,7 @@ impl DevMockApprover {
             grants: RwLock::new(HashMap::new()),
             profiles: RwLock::new(HashMap::new()),
             mode: RwLock::new(MockDecisionMode::ApproveAll),
+            phone_commands: StdMutex::new(Vec::new()),
         })
     }
 
@@ -201,6 +246,14 @@ impl DevMockApprover {
     pub fn add_profile_sync(&self, profile: AgentProfile) {
         let mut p = self.profiles.write().unwrap_or_else(|e| e.into_inner());
         p.insert(profile.profile_id.clone(), profile);
+    }
+
+    /// Queues a command as if a phone had sent it.
+    pub fn send_phone_command_sync(&self, command: PhoneCommand) {
+        self.phone_commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(command);
     }
 
     pub fn set_mode_sync(&self, mode: MockDecisionMode) {
@@ -242,6 +295,16 @@ impl ApprovalBackend for DevMockApprover {
     fn is_lease_expired(&self) -> bool {
         let guard = self.mode.read().unwrap_or_else(|e| e.into_inner());
         matches!(*guard, MockDecisionMode::LeaseExpired)
+    }
+
+    fn poll_phone_commands(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<PhoneCommand>, IpcErrorBody>> + Send + '_>,
+    > {
+        let commands =
+            std::mem::take(&mut *self.phone_commands.lock().unwrap_or_else(|e| e.into_inner()));
+        Box::pin(async move { Ok(commands) })
     }
 
     fn approve(
@@ -412,6 +475,8 @@ enum SessionHandleState {
 struct ActiveHandle {
     connection_id: String,
     agent_id: String,
+    /// The approval request that opened it, as a phone names it in a Stop.
+    request_id: [u8; 16],
     grant_handle: String,
     target_host: String,
     class: SecurityClass,
@@ -450,10 +515,77 @@ struct PendingRequestEntry {
     outcome: Mutex<Option<Result<Value, IpcErrorBody>>>,
 }
 
+/// A pause, and the agent whose denial brought it: the gate of its UID is paused with it, and both
+/// open again when the phone unpauses that agent.
+struct GatePause {
+    until: i64,
+    agent: [u8; 16],
+}
+
+/// Follows the Stops of the phones from the moment a request is made until its work is done, so that
+/// none is missed between the approval and the session it opens.
+struct StopWatch {
+    stops: broadcast::Receiver<CommandTarget>,
+    agent: [u8; 16],
+    request: [u8; 16],
+    stopped: bool,
+}
+
+impl StopWatch {
+    /// Resolves when a phone stops this request, its agent or everything.
+    async fn stopped(&mut self) {
+        while !self.stopped {
+            match self.stops.recv().await {
+                Ok(target) => self.stopped = target.covers(&self.agent, &self.request),
+                // Too many at once to know them all: one of them may have meant this
+                Err(broadcast::error::RecvError::Lagged(_)) => self.stopped = true,
+                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+            }
+        }
+    }
+
+    fn was_stopped(&mut self) -> bool {
+        while !self.stopped {
+            match self.stops.try_recv() {
+                Ok(target) => self.stopped = target.covers(&self.agent, &self.request),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => self.stopped = true,
+                Err(_) => break,
+            }
+        }
+        self.stopped
+    }
+
+    fn check(&mut self) -> Result<(), IpcErrorBody> {
+        if self.was_stopped() {
+            Err(stopped_from_phone())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `work`, given up as soon as it is stopped.
+    async fn unless_stopped<T>(&mut self, work: impl Future<Output = T>) -> Result<T, IpcErrorBody> {
+        tokio::select! {
+            biased;
+            () = self.stopped() => Err(stopped_from_phone()),
+            done = work => Ok(done),
+        }
+    }
+}
+
+fn stopped_from_phone() -> IpcErrorBody {
+    IpcErrorBody {
+        code: ErrorCode::Cancelled,
+        message: "stopped from the phone".into(),
+        retryable: false,
+        retry_after_sec: None,
+    }
+}
+
 struct AgentGate {
     phone_prompt_lock: Arc<Mutex<()>>,
     queue_slots: Arc<Semaphore>,
-    paused_until: Mutex<Option<i64>>,
+    paused: Mutex<Option<GatePause>>,
     rapid_denials: Mutex<Vec<i64>>,
 }
 
@@ -462,7 +594,7 @@ impl AgentGate {
         Arc::new(AgentGate {
             phone_prompt_lock: Arc::new(Mutex::new(())),
             queue_slots: Arc::new(Semaphore::new(MAX_AGENT_QUEUE_DEPTH)),
-            paused_until: Mutex::new(None),
+            paused: Mutex::new(None),
             rapid_denials: Mutex::new(Vec::new()),
         })
     }
@@ -541,6 +673,7 @@ pub struct AgentRunnerServer {
     handles: RwLock<HashMap<String, Arc<ActiveHandle>>>,
     pending_requests: Mutex<HashMap<String, Arc<PendingRequestEntry>>>,
     agent_gates: Mutex<HashMap<String, Arc<AgentGate>>>,
+    stops: broadcast::Sender<CommandTarget>,
     audit_log: Mutex<VecDeque<LocalAuditRecord>>,
     audit_seq: AtomicU32,
     diagnostics: Mutex<Vec<DiagnosticEntry>>,
@@ -575,6 +708,7 @@ impl AgentRunnerServer {
             handles: RwLock::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
             agent_gates: Mutex::new(HashMap::new()),
+            stops: broadcast::Sender::new(64),
             audit_log: Mutex::new(VecDeque::with_capacity(256)),
             audit_seq: AtomicU32::new(0),
             diagnostics: Mutex::new(Vec::new()),
@@ -624,6 +758,94 @@ impl AgentRunnerServer {
 
     pub async fn recent_diagnostics(&self) -> Vec<DiagnosticEntry> {
         self.diagnostics.lock().await.clone()
+    }
+
+    /// Asks the backend what the phones sent, and does it.
+    pub async fn poll_phone(&self) -> Result<(), IpcErrorBody> {
+        let lease_was_expired = self.approver.is_lease_expired();
+        for command in self.approver.poll_phone_commands().await? {
+            match command {
+                PhoneCommand::Stop(target) => {
+                    // First whoever waits for an approval or is at work, then the open sessions: a
+                    // session that opens in between looks once more at the first (`StopWatch`)
+                    let _ = self.stops.send(target);
+                    let sessions = self
+                        .stop_handles_where("stopped_remote", |_, h| {
+                            target.covers(&agent_wire_id(&h.agent_id), &h.request_id)
+                        })
+                        .await;
+                    tracing::info!(sessions, "stopped from the phone");
+                }
+                PhoneCommand::Unpause(target) => self.unpause(target).await,
+            }
+        }
+        if lease_was_expired != self.approver.is_lease_expired() {
+            self.refresh_pill().await;
+        }
+        Ok(())
+    }
+
+    async fn unpause(&self, target: CommandTarget) {
+        let gates: Vec<_> = self.agent_gates.lock().await.values().cloned().collect();
+        for gate in gates {
+            let mut paused = gate.paused.lock().await;
+            if paused.as_ref().is_some_and(|p| match target {
+                CommandTarget::Everything => true,
+                CommandTarget::Agent(id) => id == p.agent,
+                CommandTarget::Request(_) => false,
+            }) {
+                *paused = None;
+            }
+        }
+    }
+
+    /// Whether a command from a phone would change anything right now.
+    async fn waits_for_phone(&self) -> bool {
+        // Every request keeps a `StopWatch` from its approval until its work is done
+        if self.stops.receiver_count() > 0
+            || !self.handles.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            return true;
+        }
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let gates: Vec<_> = self.agent_gates.lock().await.values().cloned().collect();
+        for gate in gates {
+            if gate.paused.lock().await.as_ref().is_some_and(|p| now < p.until) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Looks for the phones' commands for as long as the runner serves: often while there is work,
+    /// seldom otherwise, and ever more seldom while the server can't be reached.
+    async fn follow_phone(&self) {
+        let mut look = tokio::time::interval(PHONE_POLL_BUSY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut next = tokio::time::Instant::now();
+        let mut failures = 0u32;
+        loop {
+            look.tick().await;
+            if tokio::time::Instant::now() < next
+                && (failures > 0 || !self.waits_for_phone().await)
+            {
+                continue;
+            }
+            let wait = match self.poll_phone().await {
+                Ok(()) => {
+                    failures = 0;
+                    PHONE_POLL_IDLE
+                }
+                Err(e) => {
+                    if failures == 0 {
+                        tracing::warn!(error = %e, "cannot look for the phone's commands");
+                    }
+                    failures = failures.saturating_add(1);
+                    (PHONE_POLL_BUSY * 2u32.saturating_pow(failures.min(4))).min(PHONE_POLL_IDLE)
+                }
+            };
+            next = tokio::time::Instant::now() + wait;
+        }
     }
 
     /// Serves `ipc1` connections on `socket_path` (hardened `0600`, `SO_PEERCRED` UID check,
@@ -697,11 +919,17 @@ impl AgentRunnerServer {
         } else {
             None
         };
+        let phone_handle = if sandbox_bound_agent.is_none() {
+            let phone_srv = Arc::clone(&self);
+            Some(tokio::spawn(async move { phone_srv.follow_phone().await }))
+        } else {
+            None
+        };
 
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
-                    if let Some(h) = reaper_handle {
+                    for h in [reaper_handle, phone_handle].into_iter().flatten() {
                         h.abort();
                     }
                     if sandbox_bound_agent.is_none() {
@@ -1513,7 +1741,7 @@ impl AgentRunnerServer {
                     return;
                 }
                 let res = match approval_res {
-                    Ok(outcome) => srv
+                    Ok((outcome, stop)) => srv
                         .register_approved_http_handle(
                             &conn_owned,
                             &agent_owned,
@@ -1522,6 +1750,7 @@ impl AgentRunnerServer {
                             class,
                             &req_id_owned,
                             outcome,
+                            stop,
                         )
                         .await
                         .map(|opened| json!(opened)),
@@ -1538,7 +1767,7 @@ impl AgentRunnerServer {
             }));
         }
 
-        let outcome = self.run_gated_approval(stream, ref_id, peer, agent, query).await?;
+        let (outcome, stop) = self.run_gated_approval(stream, ref_id, peer, agent, query).await?;
         let ev_state = if outcome.downgraded_to_once || outcome.downgraded_to_read_only {
             "narrowed"
         } else {
@@ -1553,6 +1782,7 @@ impl AgentRunnerServer {
                 policy.class,
                 &request_id,
                 outcome,
+                stop,
             )
             .await?;
         let _ = emit_event(stream, ref_id, "status", json!({ "state": ev_state })).await;
@@ -1569,6 +1799,7 @@ impl AgentRunnerServer {
         class: SecurityClass,
         request_id: &str,
         outcome: ApprovalOutcome,
+        mut stop: StopWatch,
     ) -> Result<HttpOpenResult, IpcErrorBody> {
         let is_conn_alive = {
             let conns = self
@@ -1632,6 +1863,7 @@ impl AgentRunnerServer {
         let active = Arc::new(ActiveHandle {
             connection_id: conn_id.to_owned(),
             agent_id: agent.to_owned(),
+            request_id: stop.request,
             grant_handle: grant_handle.to_owned(),
             target_host: target_host.to_owned(),
             class,
@@ -1661,6 +1893,10 @@ impl AgentRunnerServer {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(handle_id.clone(), active);
+        }
+        if stop.was_stopped() {
+            self.evict_single_handle(&handle_id, "stopped_remote").await;
+            return Err(stopped_from_phone());
         }
         self.refresh_pill().await;
 
@@ -1845,7 +2081,9 @@ impl AgentRunnerServer {
                 json!({ "state": "pending_approval", "wysiwys": true }),
             )
             .await;
-            let step_outcome = self.run_gated_approval(stream, ref_id, peer, agent, q).await?;
+            let (step_outcome, mut stop) =
+                self.run_gated_approval(stream, ref_id, peer, agent, q).await?;
+            stop.check()?;
             let now2 = time::OffsetDateTime::now_utc().unix_timestamp();
             if now2 >= step_outcome.expires_at
                 || active.is_expired_or_idle(now2)
@@ -1925,6 +2163,8 @@ impl AgentRunnerServer {
         // 3. Execute pre-evaluated call under per-handle lock with instant `stop` cancellation!
         let exec_res = {
             let mut state = active.state.lock().await;
+            // Listens before it looks, or a Stop between the two would be missed
+            let cancelled = active.cancel_notify.notified();
             if active.cancelled.load(Ordering::SeqCst) {
                 return Err(IpcErrorBody {
                     code: ErrorCode::Cancelled,
@@ -1955,7 +2195,7 @@ impl AgentRunnerServer {
                 });
             }
             tokio::select! {
-                _ = active.cancel_notify.notified() => {
+                _ = cancelled => {
                     return Err(IpcErrorBody {
                         code: ErrorCode::Cancelled,
                         message: "request cancelled by stop".into(),
@@ -2126,7 +2366,7 @@ impl AgentRunnerServer {
             }
         }
 
-        let outcome = self
+        let (outcome, mut stop) = self
             .run_gated_approval(
                 stream,
                 ref_id,
@@ -2230,9 +2470,9 @@ impl AgentRunnerServer {
         session.allow_test_loopback = self.allow_test_loopback;
         session.pinned_test_addr = self.pinned_test_addr;
 
-        let executed = session
-            .execute_evaluated(method, parsed, fresh_eval, &headers, true)
-            .await?;
+        let executed = stop
+            .unless_stopped(session.execute_evaluated(method, parsed, fresh_eval, &headers, true))
+            .await??;
         let (calls, writes, up, down) = session.budgets.stats();
         // Immediately drop `session` (wiping SlabSecret!) BEFORE streaming reply completes.
         drop(session);
@@ -2357,7 +2597,7 @@ impl AgentRunnerServer {
             .map(|s| s.grant_handle.clone())
             .unwrap_or_else(|| profile_id.to_owned());
 
-        let outcome = self
+        let (outcome, mut stop) = self
             .run_gated_approval(
                 stream,
                 ref_id,
@@ -2445,6 +2685,7 @@ impl AgentRunnerServer {
             &standins,
             &scrubber,
             &cgroup,
+            stop.stopped(),
         )
         .await?;
 
@@ -2510,7 +2751,7 @@ impl AgentRunnerServer {
             });
         }
         let target = bpol.sign_in_hosts.first().cloned().unwrap_or_default();
-        let outcome = self
+        let (outcome, mut stop) = self
             .run_gated_approval(
                 stream,
                 ref_id,
@@ -2577,6 +2818,7 @@ impl AgentRunnerServer {
         let active = Arc::new(ActiveHandle {
             connection_id: conn_id.to_owned(),
             agent_id: agent.to_owned(),
+            request_id: stop.request,
             grant_handle: grant_handle.to_owned(),
             target_host: post_host,
             class: SecurityClass::B,
@@ -2596,6 +2838,10 @@ impl AgentRunnerServer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(handle_id.clone(), active);
+        if stop.was_stopped() {
+            self.evict_single_handle(&handle_id, "stopped_remote").await;
+            return Err(stopped_from_phone());
+        }
         self.refresh_pill().await;
 
         Ok(json!(BrowserSignInResult {
@@ -2762,7 +3008,7 @@ impl AgentRunnerServer {
                     retry_after_sec: None,
                 })?;
 
-        let outcome = self
+        let (outcome, mut stop) = self
             .run_gated_approval(
                 stream,
                 ref_id,
@@ -2788,6 +3034,7 @@ impl AgentRunnerServer {
                 },
             )
             .await?;
+        stop.check()?;
 
         // Fail closed unless phone returned valid OpenSSH SSHSIG ASCII armor (`KA-H03`)!
         let sig_secret = outcome.secret_primary.ok_or_else(|| IpcErrorBody {
@@ -2839,9 +3086,9 @@ impl AgentRunnerServer {
             let mut evictable = Vec::new();
             for (k, g) in map.iter() {
                 if Arc::strong_count(g) == 1
-                    && g.paused_until
+                    && g.paused
                         .try_lock()
-                        .is_ok_and(|p| p.is_none_or(|u| now >= u))
+                        .is_ok_and(|p| p.as_ref().is_none_or(|p| now >= p.until))
                     && g.rapid_denials
                         .try_lock()
                         .is_ok_and(|d| d.iter().all(|&ts| now - ts > 120))
@@ -2866,7 +3113,7 @@ impl AgentRunnerServer {
     }
 
     async fn check_gate_paused(gate: &AgentGate, now: i64) -> Result<(), IpcErrorBody> {
-        if let Some(until) = *gate.paused_until.lock().await
+        if let Some(GatePause { until, .. }) = *gate.paused.lock().await
             && now < until
         {
             return Err(IpcErrorBody {
@@ -2879,6 +3126,16 @@ impl AgentRunnerServer {
         Ok(())
     }
 
+    /// Follows the phones' Stops for the request `query` makes, from now on.
+    fn watch_stops(&self, query: &ApprovalQuery) -> StopWatch {
+        StopWatch {
+            stops: self.stops.subscribe(),
+            agent: agent_wire_id(&query.agent_id),
+            request: request_wire_id(&query.request_id),
+            stopped: false,
+        }
+    }
+
     async fn run_gated_approval(
         &self,
         stream: &mut UnixStream,
@@ -2886,7 +3143,8 @@ impl AgentRunnerServer {
         peer: &crate::cgroup::VerifiedPeer,
         agent: &str,
         query: ApprovalQuery,
-    ) -> Result<ApprovalOutcome, IpcErrorBody> {
+    ) -> Result<(ApprovalOutcome, StopWatch), IpcErrorBody> {
+        let mut stop = self.watch_stops(&query);
         let (primary_gate, secondary_gate) =
             self.get_or_create_gates(peer.uid, peer.sandbox_verified, agent).await;
 
@@ -2925,9 +3183,11 @@ impl AgentRunnerServer {
         {
             let _ = emit_event(stream, ref_id, "status", json!({ "state": "queued" })).await;
         }
-        let _active_prompt_1 = primary_gate.phone_prompt_lock.lock().await;
+        let _active_prompt_1 = stop
+            .unless_stopped(primary_gate.phone_prompt_lock.lock())
+            .await?;
         let _active_prompt_2 = match &secondary_gate {
-            Some(sec) => Some(sec.phone_prompt_lock.lock().await),
+            Some(sec) => Some(stop.unless_stopped(sec.phone_prompt_lock.lock()).await?),
             None => None,
         };
         // Re-check pause state after acquiring prompt lock (a previous queued prompt may have tripped pause!).
@@ -2945,8 +3205,10 @@ impl AgentRunnerServer {
         )
         .await;
 
-        self.finish_gate_approval(&primary_gate, secondary_gate.as_deref(), query)
-            .await
+        let outcome = self
+            .finish_gate_approval(&primary_gate, secondary_gate.as_deref(), query, &mut stop)
+            .await?;
+        Ok((outcome, stop))
     }
 
     async fn run_gated_approval_detached(
@@ -2955,7 +3217,8 @@ impl AgentRunnerServer {
         sandbox_verified: bool,
         agent: &str,
         query: ApprovalQuery,
-    ) -> Result<ApprovalOutcome, IpcErrorBody> {
+    ) -> Result<(ApprovalOutcome, StopWatch), IpcErrorBody> {
+        let mut stop = self.watch_stops(&query);
         let (primary_gate, secondary_gate) =
             self.get_or_create_gates(peer_uid, sandbox_verified, agent).await;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -2984,9 +3247,11 @@ impl AgentRunnerServer {
         } else {
             None
         };
-        let _active_prompt_1 = primary_gate.phone_prompt_lock.lock().await;
+        let _active_prompt_1 = stop
+            .unless_stopped(primary_gate.phone_prompt_lock.lock())
+            .await?;
         let _active_prompt_2 = match &secondary_gate {
-            Some(sec) => Some(sec.phone_prompt_lock.lock().await),
+            Some(sec) => Some(stop.unless_stopped(sec.phone_prompt_lock.lock()).await?),
             None => None,
         };
         let now_locked = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -2994,8 +3259,10 @@ impl AgentRunnerServer {
         if let Some(sec) = &secondary_gate {
             Self::check_gate_paused(sec, now_locked).await?;
         }
-        self.finish_gate_approval(&primary_gate, secondary_gate.as_deref(), query)
-            .await
+        let outcome = self
+            .finish_gate_approval(&primary_gate, secondary_gate.as_deref(), query, &mut stop)
+            .await?;
+        Ok((outcome, stop))
     }
 
     async fn finish_gate_approval(
@@ -3003,19 +3270,24 @@ impl AgentRunnerServer {
         primary_gate: &AgentGate,
         secondary_gate: Option<&AgentGate>,
         query: ApprovalQuery,
+        stop: &mut StopWatch,
     ) -> Result<ApprovalOutcome, IpcErrorBody> {
-        let outcome = self.approver.approve(&self.slab, query).await?;
+        let agent = agent_wire_id(&query.agent_id);
+        let outcome = stop
+            .unless_stopped(self.approver.approve(&self.slab, query))
+            .await??;
         if !outcome.approved {
             let now2 = time::OffsetDateTime::now_utc().unix_timestamp();
             for gate in std::iter::once(primary_gate).chain(secondary_gate) {
+                let pause = GatePause { until: now2 + 600, agent };
                 if outcome.pause_10m {
-                    *gate.paused_until.lock().await = Some(now2 + 600);
+                    *gate.paused.lock().await = Some(pause);
                 } else {
                     let mut denials = gate.rapid_denials.lock().await;
                     denials.retain(|&ts| now2 - ts <= 120);
                     denials.push(now2);
                     if denials.len() >= 3 {
-                        *gate.paused_until.lock().await = Some(now2 + 600);
+                        *gate.paused.lock().await = Some(pause);
                         denials.clear();
                     }
                 }
@@ -3101,15 +3373,23 @@ impl AgentRunnerServer {
         conn_filter: Option<&str>,
         handle_filter: Option<&str>,
     ) -> usize {
+        self.stop_handles_where("stopped", |hid, active| {
+            conn_filter.is_none_or(|c| active.connection_id == c)
+                && handle_filter.is_none_or(|h| hid == h)
+        })
+        .await
+    }
+
+    async fn stop_handles_where(
+        &self,
+        outcome: &str,
+        matches: impl Fn(&str, &ActiveHandle) -> bool,
+    ) -> usize {
         let removed: Vec<Arc<ActiveHandle>> = {
             let mut map = self.handles.write().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(hid, active)| {
-                    let conn_match = conn_filter.is_none_or(|c| active.connection_id == c);
-                    let hid_match = handle_filter.is_none_or(|h| hid.as_str() == h);
-                    conn_match && hid_match
-                })
+                .filter(|(hid, active)| matches(hid, active))
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut out = Vec::with_capacity(keys.len());
@@ -3123,7 +3403,7 @@ impl AgentRunnerServer {
         };
         let count = removed.len();
         for h in removed {
-            self.record_handle_close_audit(&h, "stopped").await;
+            self.record_handle_close_audit(&h, outcome).await;
         }
         self.refresh_pill().await;
         count
@@ -3367,6 +3647,13 @@ fn parse_headers_param(v: Option<&Value>) -> Vec<(String, String)> {
             Some((pair[0].as_str()?.to_owned(), pair[1].as_str()?.to_owned()))
         })
         .collect()
+}
+
+/// A request's id as the phones see it. Every request the runner makes carries a UUID.
+fn request_wire_id(request_id: &str) -> [u8; 16] {
+    uuid::Uuid::parse_str(request_id)
+        .map(|id| *id.as_bytes())
+        .unwrap_or_default()
 }
 
 async fn emit_event(
