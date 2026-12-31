@@ -2562,6 +2562,69 @@ mod tests {
         assert!(renewals[1].2.contains("deviceProof"));
     }
 
+    /// Whether each renewal the server was sent carried a second proof.
+    fn proven(seen: &Seen) -> Vec<bool> {
+        renewals(seen)
+            .iter()
+            .map(|(_, _, body)| body.contains("deviceProof"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_400_sends_the_renewal_once_more_without_the_proof() {
+        let listed = vec![json!(["device-proof-2"])];
+        let (origin, seen) = scripted_server(listed, vec![(400, "invalid-request")]).await;
+        let (p, _) = enrollable(&origin);
+        p.runner.refresh_tokens().await.expect("refresh");
+
+        assert_eq!(proven(&seen), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_asks_for_the_proof_gets_the_key_the_runner_holds() {
+        let configs = vec![json!([]), json!(["device-proof-2"])];
+        let refusals = vec![(401, "device-proof-required")];
+        let (origin, seen) = scripted_server(configs, refusals).await;
+        let (p, path) = enrollable(&origin);
+        second_key::read_or_make(&second_key::path_for(&path), p.runner.dpop.jkt()).expect("key");
+        p.runner.refresh_tokens().await.expect("refresh");
+
+        assert_eq!(proven(&seen), [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_signature_is_made_again_once_and_the_tokens_stay() {
+        let listed = vec![json!(["device-proof-2"])];
+        let refusals = vec![(401, "device-proof-invalid"); 2];
+        let (origin, seen) = scripted_server(listed, refusals).await;
+        let (p, path) = enrollable(&origin);
+        let before = fs::read_to_string(&path).expect("state");
+
+        let refused = p.runner.refresh_tokens().await.expect_err("refused");
+
+        assert!(refused.message.contains("refused the second device key"));
+        assert!(refused.retryable);
+        assert_eq!(proven(&seen), [true, true]);
+        assert_eq!(fs::read_to_string(&path).expect("state"), before);
+    }
+
+    #[tokio::test]
+    async fn another_key_at_the_server_asks_for_pairing_unless_the_state_has_other_tokens() {
+        let listed = vec![json!(["device-proof-2"])];
+        let refusals = vec![(401, "device-proof-mismatch"); 2];
+        let (origin, seen) = scripted_server(listed, refusals).await;
+        let (mut p, path) = enrollable(&origin);
+
+        let refused = p.runner.refresh_tokens().await.expect_err("mismatch");
+        assert!(refused.message.contains("pair it again"));
+
+        // Another daemon over the same state file renewed meanwhile
+        p.pairing.state.refresh_token = format!("klv_rr_{}", B64U.encode([7u8; 32]));
+        RemoteKlavidorApprover::save_state_file(&path, &p.pairing.state).expect("save");
+        p.runner.refresh_tokens().await.expect("its tokens are taken");
+        assert_eq!(renewals(&seen).len(), 2);
+    }
+
     #[test]
     fn a_second_key_of_another_dpop_key_is_deleted_and_never_used() {
         let dir = std::env::temp_dir().join(format!("klv-key-test-{}", uuid::Uuid::new_v4().simple()));
