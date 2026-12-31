@@ -373,10 +373,7 @@ impl RemoteKlavidorApprover {
             profiles.insert(p.profile_id.clone(), p);
         }
 
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(35))
-            .redirect(reqwest::redirect::Policy::none())
+        let http = relay_client_builder()
             .build()
             .map_err(|e| format!("http client: {e}"))?;
 
@@ -1371,6 +1368,16 @@ fn unpack_release_payload_into_slab(
     Ok((Some(p), None))
 }
 
+/// The HTTP client that talks to the Klavidor Server, before it is built, so that a test can add
+/// a root of its own.
+fn relay_client_builder() -> reqwest::ClientBuilder {
+    crate::install_crypto_provider();
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(35))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
 /// Streams a reqwest HTTP response body with a strict hard byte cap so untrusted `P4` relay
 /// servers cannot OOM the runner daemon (`KA-M07`).
 async fn read_bounded_reqwest_body(
@@ -1651,6 +1658,82 @@ fn offline_err(msg: &str) -> IpcErrorBody {
 mod tests {
     use super::*;
     use kemlock_crypto::agent1::exec::ControlSignerKey;
+    use rustls::NamedGroup;
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+    use rustls::pki_types::PrivateKeyDer;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    /// The key exchange the relay's client agrees on with a server that accepts `kx_groups`, after
+    /// one request and its answer. Nothing here installs a TLS provider: the client's builder does.
+    async fn relay_group(kx_groups: Vec<&'static dyn SupportedKxGroup>) -> NamedGroup {
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .expect("parameters")
+            .self_signed(&key)
+            .expect("a certificate");
+        let provider = CryptoProvider {
+            kx_groups,
+            ..aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .expect("a server configuration");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("a connection");
+            let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+                .accept(stream)
+                .await
+                .expect("a TLS handshake");
+            let group = stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .expect("a key exchange")
+                .name();
+            let mut request = [0u8; 4096];
+            assert!(stream.read(&mut request).await.expect("a request") > 0);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("answered");
+            stream.shutdown().await.ok();
+            group
+        });
+        let root = reqwest::Certificate::from_der(certificate.der()).expect("a root");
+        let answer = relay_client_builder()
+            .add_root_certificate(root)
+            .resolve("localhost", address)
+            .build()
+            .expect("a client")
+            .get(format!("https://localhost:{}/", address.port()))
+            .send()
+            .await
+            .expect("the server answers");
+        assert_eq!(answer.status().as_u16(), 204);
+        server.await.expect("the server ends")
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_provider_connection_prefers_post_quantum() {
+        let groups = aws_lc_rs::default_provider().kx_groups;
+        assert_eq!(relay_group(groups).await, NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn it_still_connects_to_a_provider_without_it() {
+        let groups = vec![aws_lc_rs::kx_group::X25519];
+        assert_eq!(relay_group(groups).await, NamedGroup::X25519);
+    }
 
     #[test]
     fn dpop_signer_normalizes_htu_and_produces_valid_jkt_and_jwt() {
