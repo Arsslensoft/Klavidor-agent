@@ -44,6 +44,7 @@ use klavidor_agent_ipc::{ErrorCode, GrantDescriptor, IpcErrorBody};
 use klavidor_agent_policy::{GrantPolicy, NarrowedScope, profile::AgentProfile};
 
 use crate::{
+    second_key::{self, SecondKey},
     server::{
         ApprovalBackend, ApprovalOutcome, ApprovalQuery, CommandTarget, PhoneCommand,
         grant_to_descriptor,
@@ -54,6 +55,9 @@ use crate::{
 const UPLOAD_FRAME_VERSION: u8 = 1;
 const MAX_REPLAY_IDS: usize = 2_048;
 const MAX_REFRESH_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_CONFIG_RESPONSE_BYTES: usize = 64 * 1024;
+/// What starts a runner's refresh token; the rest is base64url of the bytes the second key signs.
+const REFRESH_TOKEN_PREFIX: &str = "klv_rr_";
 const REPLAY_TTL_SECS: i64 = 600;
 /// Hard cap on one inbox answer: far above what the server keeps for a runner.
 const MAX_INBOX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -108,6 +112,11 @@ pub struct RunnerStateFile {
     #[serde(default)]
     #[zeroize(skip)]
     pub profiles: Vec<AgentProfile>,
+    /// The hash of the second key the server last answered tokens to (`second_key.rs`); absent while this runner is
+    /// not enrolled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub second_key_hash: Option<String>,
 }
 
 impl core::fmt::Debug for RunnerStateFile {
@@ -286,6 +295,7 @@ struct MutableRemoteState {
     agent_grant_map: BTreeMap<String, Vec<String>>,
     grants: HashMap<String, GrantPolicy>,
     profiles: HashMap<String, AgentProfile>,
+    second_key_hash: Option<String>,
 }
 
 /// Production `ApprovalBackend` speaking real `agent1` binary `application/octet-stream` envelopes
@@ -301,6 +311,8 @@ pub struct RemoteKlavidorApprover {
     http: reqwest::Client,
     refresh_lock: AsyncMutex<()>,
     persist_lock: StdMutex<()>,
+    /// Whether the server's config listed the second key's feature, once it was read since the daemon started.
+    takes_second_key: StdMutex<Option<bool>>,
     inner: RwLock<MutableRemoteState>,
 }
 
@@ -402,6 +414,7 @@ impl RemoteKlavidorApprover {
             http,
             refresh_lock: AsyncMutex::new(()),
             persist_lock: StdMutex::new(()),
+            takes_second_key: StdMutex::new(None),
             inner: RwLock::new(MutableRemoteState {
                 runner_label: file.runner_label.clone(),
                 access_token: Zeroizing::new(file.access_token.clone()),
@@ -416,6 +429,7 @@ impl RemoteKlavidorApprover {
                 agent_grant_map: file.agent_grant_map.clone(),
                 grants,
                 profiles,
+                second_key_hash: file.second_key_hash.clone(),
             }),
         }))
     }
@@ -509,6 +523,7 @@ impl RemoteKlavidorApprover {
                 agent_grant_map: guard.agent_grant_map.clone(),
                 grants: guard.grants.values().cloned().collect(),
                 profiles: guard.profiles.values().cloned().collect(),
+                second_key_hash: guard.second_key_hash.clone(),
             }
         };
         Self::save_state_file(&self.state_path, &snapshot)
@@ -749,29 +764,73 @@ impl RemoteKlavidorApprover {
 
     /// Rotates runner access/refresh tokens via `/kem/v1/agents/runner/token/refresh`, handling
     /// `DPoP-Nonce` challenge retries and persisting the rotated tokens atomically to `0600` disk!
+    ///
+    /// A server that lists `device-proof-2` is sent the second key's proof too (`second_key.rs`), and each of its
+    /// answers about it is followed once. A runner whose enrolled key is gone, or that the server holds another key
+    /// for, has to be paired again.
     pub async fn refresh_tokens(&self) -> Result<(), IpcErrorBody> {
         let _guard = self.refresh_lock.lock().await;
-        let refresh = {
+        let (refresh, enrolled) = {
             let g = self
                 .inner
                 .read()
                 .map_err(|_| internal_err("state lock poisoned"))?;
-            g.refresh_token.clone()
+            (g.refresh_token.clone(), g.second_key_hash.clone())
         };
         let url = format!("{}/kem/v1/agents/runner/token/refresh", self.server_origin);
-        for attempt in 0..2 {
+        let subject = refresh
+            .strip_prefix(REFRESH_TOKEN_PREFIX)
+            .and_then(|token| B64U.decode(token).ok())
+            .map(Zeroizing::new);
+        let listed = subject.is_some() && self.server_takes_second_key(false).await;
+        let mut key = if listed {
+            self.second_key_to_refresh_with(enrolled.as_deref())?
+        } else {
+            None
+        };
+        // Each at most once, so that no answer starts another round
+        let mut nonce_retried = false;
+        let mut changed_mind = false;
+        let mut signed_again = false;
+        let mut sent_again = false;
+        loop {
             let proof = self
                 .dpop
                 .sign_proof("POST", &url, None)
                 .map_err(|e| internal_err(&e))?;
-            let resp = self
+            let mut request = json!({ "refreshToken": refresh.as_str() });
+            let mut sent = None;
+            if let (Some(key), Some(subject)) = (&key, &subject) {
+                // A refresh is never sent without a proof because the signing failed
+                let signature = key
+                    .sign_refresh(&proof, subject)
+                    .ok_or_else(|| offline_err("the second device key could not sign"))?;
+                request["deviceProof"] = json!({
+                    "publicKey": B64U.encode(key.public_key()),
+                    "signature": B64U.encode(signature),
+                });
+                sent = Some(key.hash());
+            }
+            let answer = self
                 .http
                 .post(&url)
                 .header("DPoP", proof)
-                .json(&json!({ "refreshToken": refresh.as_str() }))
+                .json(&request)
                 .send()
-                .await
-                .map_err(|_| offline_err("cannot reach Klavidor server for token refresh"))?;
+                .await;
+            let resp = match answer {
+                Ok(resp) => resp,
+                // The answer may be all that was lost: the server takes the token again from the same keys
+                Err(_) if !sent_again => {
+                    sent_again = true;
+                    continue;
+                }
+                Err(_) => {
+                    return Err(offline_err(
+                        "cannot reach Klavidor server for token refresh",
+                    ));
+                }
+            };
             let had_nonce = if let Some(nonce) = resp
                 .headers()
                 .get("DPoP-Nonce")
@@ -788,11 +847,64 @@ impl RemoteKlavidorApprover {
                 .iter()
                 .filter_map(|v| v.to_str().ok())
                 .any(|s| s.to_ascii_lowercase().contains("use_dpop_nonce"));
-            if resp.status().as_u16() == 401 && attempt == 0 && had_nonce && wants_dpop_nonce {
+            let status = resp.status().as_u16();
+            if status == 401 && !nonce_retried && had_nonce && wants_dpop_nonce {
+                nonce_retried = true;
+                continue;
+            }
+            if status >= 500 && !sent_again {
+                sent_again = true;
                 continue;
             }
             if !resp.status().is_success() {
-                return Err(offline_err("runner token refresh rejected"));
+                let slug = problem_slug(resp).await;
+                // The server asks for a proof that wasn't sent: its config is read again
+                let asked_for = status == 401
+                    && slug == "device-proof-required"
+                    && sent.is_none()
+                    && !changed_mind
+                    && subject.is_some()
+                    && self.server_takes_second_key(true).await;
+                match (status, slug.as_str()) {
+                    // A server that doesn't know the member, such as one put back to an older version
+                    (400, "invalid-request") if sent.is_some() && !changed_mind => {
+                        changed_mind = true;
+                        self.server_takes_second_key(true).await;
+                        key = None;
+                        continue;
+                    }
+                    (401, "device-proof-required") if asked_for => {
+                        changed_mind = true;
+                        // The server has a key: any new one would be refused
+                        key = match second_key::read(
+                            &second_key::path_for(&self.state_path),
+                            self.dpop.jkt(),
+                        ) {
+                            Ok(Some(held)) => Some(held),
+                            Ok(None) => return Err(pair_again()),
+                            Err(_) => {
+                                return Err(offline_err("the second device key cannot be read"));
+                            }
+                        };
+                        continue;
+                    }
+                    (401, "device-proof-invalid") if sent.is_some() && !signed_again => {
+                        signed_again = true;
+                        continue;
+                    }
+                    (401, "device-proof-mismatch") => {
+                        // Another daemon over the same state file may have renewed meanwhile
+                        return if self.take_newer_tokens(&refresh)? {
+                            Ok(())
+                        } else {
+                            Err(pair_again())
+                        };
+                    }
+                    (401, "device-proof-required" | "device-proof-invalid") => {
+                        return Err(offline_err("the server refused the second device key"));
+                    }
+                    _ => return Err(offline_err("runner token refresh rejected")),
+                }
             }
             let raw_body =
                 Zeroizing::new(read_bounded_reqwest_body(resp, MAX_REFRESH_RESPONSE_BYTES).await?);
@@ -815,12 +927,86 @@ impl RemoteKlavidorApprover {
                     .map_err(|_| internal_err("state lock poisoned"))?;
                 g.access_token = Zeroizing::new(new_access.to_owned());
                 g.refresh_token = Zeroizing::new(new_refresh.to_owned());
+                if sent.is_some() {
+                    g.second_key_hash = sent;
+                }
             }
             self.persist_current_state()
                 .map_err(|e| internal_err(&e))?;
             return Ok(());
         }
-        Err(offline_err("DPoP-Nonce retry exhausted during token refresh"))
+    }
+
+    /// Whether the server's config lists the second key's feature. Read once, and `again` when an answer says it may
+    /// have changed; a config that can't be read lists nothing.
+    async fn server_takes_second_key(&self, again: bool) -> bool {
+        let known = self.takes_second_key.lock().ok().and_then(|known| *known);
+        if !again && let Some(known) = known {
+            return known;
+        }
+        let url = format!("{}/kem/v1/config", self.server_origin);
+        let Ok(resp) = self.http.get(&url).send().await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(raw) = read_bounded_reqwest_body(resp, MAX_CONFIG_RESPONSE_BYTES).await else {
+            return false;
+        };
+        let Ok(config) = serde_json::from_slice::<Value>(&raw) else {
+            return false;
+        };
+        let listed = config
+            .get("features")
+            .and_then(Value::as_array)
+            .is_some_and(|features| {
+                features
+                    .iter()
+                    .any(|f| f.as_str() == Some(second_key::FEATURE))
+            });
+        if let Ok(mut known) = self.takes_second_key.lock() {
+            *known = Some(listed);
+        }
+        listed
+    }
+
+    /// The second key to renew with. An enrolled runner signs with the key it enrolled and no other; one that isn't
+    /// makes its key, and goes without where it can't be saved.
+    fn second_key_to_refresh_with(
+        &self,
+        enrolled: Option<&str>,
+    ) -> Result<Option<SecondKey>, IpcErrorBody> {
+        let path = second_key::path_for(&self.state_path);
+        let Some(enrolled) = enrolled else {
+            return Ok(second_key::read_or_make(&path, self.dpop.jkt()).ok());
+        };
+        match second_key::read(&path, self.dpop.jkt()) {
+            Ok(Some(key)) if key.hash() == enrolled => Ok(Some(key)),
+            Ok(_) => Err(pair_again()),
+            Err(_) => Err(offline_err("the second device key cannot be read")),
+        }
+    }
+
+    /// Takes the tokens the state file holds, when they are no longer `used`.
+    fn take_newer_tokens(&self, used: &str) -> Result<bool, IpcErrorBody> {
+        let raw = Zeroizing::new(
+            fs::read_to_string(&self.state_path)
+                .map_err(|_| internal_err("state file cannot be read"))?,
+        );
+        let file: RunnerStateFile =
+            serde_json::from_str(&raw).map_err(|_| internal_err("state file cannot be parsed"))?;
+        if file.refresh_token == used {
+            return Ok(false);
+        }
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| internal_err("state lock poisoned"))?;
+        g.access_token = Zeroizing::new(file.access_token.clone());
+        g.refresh_token = Zeroizing::new(file.refresh_token.clone());
+        g.second_key_hash.clone_from(&file.second_key_hash);
+        Ok(true)
     }
 
     /// Sends a DPoP-authenticated binary (`application/octet-stream`) or GET request, retrying
@@ -1378,6 +1564,28 @@ fn relay_client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
+/// The end of the `type` of a problem answer, such as `device-proof-required`; empty when it is none.
+async fn problem_slug(resp: reqwest::Response) -> String {
+    let Ok(raw) = read_bounded_reqwest_body(resp, MAX_REFRESH_RESPONSE_BYTES).await else {
+        return String::new();
+    };
+    serde_json::from_slice::<Value>(&raw)
+        .ok()
+        .and_then(|problem| {
+            problem
+                .get("type")?
+                .as_str()?
+                .strip_prefix("urn:kemlock:problem:")
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+/// The runner's enrolled keys no longer match what the server holds.
+fn pair_again() -> IpcErrorBody {
+    internal_err("this runner's device key is gone or not the one the server has: pair it again")
+}
+
 /// Streams a reqwest HTTP response body with a strict hard byte cap so untrusted `P4` relay
 /// servers cannot OOM the runner daemon (`KA-M07`).
 async fn read_bounded_reqwest_body(
@@ -1853,6 +2061,7 @@ mod tests {
             agent_grant_map,
             grants,
             profiles: vec![],
+            second_key_hash: None,
         };
         TestPairing {
             state,
@@ -2166,6 +2375,149 @@ mod tests {
                 format!("DELETE /kem/v1/agents/runner/inbox/controls/{id} HTTP/1.1"),
             ]
         );
+    }
+
+    /// What a renewal server was sent: the request line, the `DPoP` header and the body.
+    type Seen = Arc<StdMutex<Vec<(String, String, String)>>>;
+
+    /// A server whose config lists `features` and which answers every renewal with new tokens.
+    async fn renewal_server(features: Value) -> (String, Seen) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let seen = Seen::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut count = 0u8;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte).await.unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let header = |name: &str| {
+                    head.lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.trim().to_owned())
+                };
+                let length = header("content-length").and_then(|v| v.parse().ok());
+                let mut body = vec![0u8; length.unwrap_or(0)];
+                sock.read_exact(&mut body).await.expect("body");
+                let line = head.lines().next().unwrap_or("").to_owned();
+                let answer = if line.starts_with("GET ") {
+                    json!({ "features": features }).to_string()
+                } else {
+                    count += 1;
+                    json!({
+                        "accessToken": format!("klv_ra_{count}"),
+                        "refreshToken": format!("klv_rr_{}", B64U.encode([count; 32])),
+                    })
+                    .to_string()
+                };
+                log.lock().expect("log").push((
+                    line,
+                    header("dpop").unwrap_or_default(),
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        (origin, seen)
+    }
+
+    /// A paired runner of `origin` whose refresh token is one the server could have made.
+    fn enrollable(origin: &str) -> (PairedRunner, PathBuf) {
+        let mut p = PairedRunner::with_origin(origin);
+        p.pairing.state.refresh_token = format!("klv_rr_{}", B64U.encode([9u8; 32]));
+        let path = p.dir.join("runner-state.json");
+        RemoteKlavidorApprover::save_state_file(&path, &p.pairing.state).expect("save");
+        p.runner = RemoteKlavidorApprover::load(&path).expect("load");
+        (p, path)
+    }
+
+    fn renewals(seen: &Seen) -> Vec<(String, String, String)> {
+        let log = seen.lock().expect("log");
+        log.iter()
+            .filter(|(line, ..)| line.starts_with("POST "))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_renewal_signs_with_the_second_key_and_a_restart_keeps_it() {
+        use kemlock_crypto::device_proof::{Purpose, verify};
+        let (origin, seen) = renewal_server(json!(["device-proof-2"])).await;
+        let (p, path) = enrollable(&origin);
+        p.runner.refresh_tokens().await.expect("refresh");
+        let restarted = RemoteKlavidorApprover::load(&path).expect("load");
+        restarted.refresh_tokens().await.expect("refresh again");
+
+        let renewals = renewals(&seen);
+        assert_eq!(renewals.len(), 2);
+        let mut keys = Vec::new();
+        for ((_, dpop, body), subject) in renewals.iter().zip([[9u8; 32], [1u8; 32]]) {
+            let body: Value = serde_json::from_str(body).expect("json");
+            let part = |name: &str| {
+                let text = body["deviceProof"][name].as_str().expect("member");
+                B64U.decode(text).expect("base64url")
+            };
+            let (public_key, signature) = (part("publicKey"), part("signature"));
+            verify(&public_key, Purpose::Refresh, dpop, &subject, &signature).expect("signature");
+            keys.push(public_key);
+        }
+        assert_eq!(keys[0], keys[1]);
+        let file = fs::metadata(second_key::path_for(&path)).expect("key file");
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        assert_eq!(restarted.dpop.jkt(), p.runner.dpop.jkt());
+    }
+
+    #[tokio::test]
+    async fn a_lost_second_key_asks_for_pairing_and_sends_nothing() {
+        let (origin, seen) = renewal_server(json!(["device-proof-2"])).await;
+        let (p, path) = enrollable(&origin);
+        p.runner.refresh_tokens().await.expect("refresh");
+        fs::remove_file(second_key::path_for(&path)).expect("lose the key");
+
+        let refused = p.runner.refresh_tokens().await.expect_err("no key");
+
+        assert!(refused.message.contains("pair it again"));
+        assert!(!refused.retryable);
+        assert_eq!(renewals(&seen).len(), 1);
+        assert!(
+            !second_key::path_for(&path).exists(),
+            "no new key takes its place"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_feature_gets_no_second_proof() {
+        let (origin, seen) = renewal_server(json!(["agent-access"])).await;
+        let (p, path) = enrollable(&origin);
+        p.runner.refresh_tokens().await.expect("refresh");
+
+        assert!(!renewals(&seen)[0].2.contains("deviceProof"));
+        assert!(!second_key::path_for(&path).exists());
+    }
+
+    #[test]
+    fn a_second_key_of_another_dpop_key_is_deleted_and_never_used() {
+        let dir = std::env::temp_dir().join(format!("klv-key-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).expect("dir");
+        let path = second_key::path_for(&dir.join("runner-state.json"));
+        let made = second_key::read_or_make(&path, "one").expect("make");
+        let kept = second_key::read_or_make(&path, "one").expect("read");
+        assert_eq!(made.hash(), kept.hash());
+
+        assert!(second_key::read(&path, "another").expect("read").is_none());
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).expect("clean up");
     }
 
     #[test]
