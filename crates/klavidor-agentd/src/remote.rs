@@ -8,6 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 
@@ -312,7 +313,7 @@ pub struct RemoteKlavidorApprover {
     refresh_lock: AsyncMutex<()>,
     persist_lock: StdMutex<()>,
     /// Whether the server's config listed the second key's feature, once it was read since the daemon started.
-    takes_second_key: StdMutex<Option<bool>>,
+    takes_second_key: AtomicBool,
     inner: RwLock<MutableRemoteState>,
 }
 
@@ -414,7 +415,7 @@ impl RemoteKlavidorApprover {
             http,
             refresh_lock: AsyncMutex::new(()),
             persist_lock: StdMutex::new(()),
-            takes_second_key: StdMutex::new(None),
+            takes_second_key: AtomicBool::new(false),
             inner: RwLock::new(MutableRemoteState {
                 runner_label: file.runner_label.clone(),
                 access_token: Zeroizing::new(file.access_token.clone()),
@@ -937,12 +938,24 @@ impl RemoteKlavidorApprover {
         }
     }
 
-    /// Whether the server's config lists the second key's feature. Read once, and `again` when an answer says it may
-    /// have changed; a config that can't be read lists nothing.
+    /// Renews the tokens at once when the server holds no second key for this runner yet: a claim sends no proof, so the
+    /// first renewal is what enrolls it. One that fails is made again by the next request that needs a new token.
+    pub async fn enroll_second_key(&self) {
+        let enrolled = self
+            .inner
+            .read()
+            .is_ok_and(|g| g.second_key_hash.is_some());
+        if !enrolled && let Err(e) = self.refresh_tokens().await {
+            tracing::warn!(error = %e, "could not renew the tokens to enroll the second device key");
+        }
+    }
+
+    /// Whether the server's config lists the second key's feature. Read at each renewal until it does, so that a server
+    /// that was updated is noticed, and `again` when an answer says it may have changed; a config that can't be read lists
+    /// nothing.
     async fn server_takes_second_key(&self, again: bool) -> bool {
-        let known = self.takes_second_key.lock().ok().and_then(|known| *known);
-        if !again && let Some(known) = known {
-            return known;
+        if !again && self.takes_second_key.load(Ordering::Relaxed) {
+            return true;
         }
         let url = format!("{}/kem/v1/config", self.server_origin);
         let Ok(resp) = self.http.get(&url).send().await else {
@@ -965,9 +978,7 @@ impl RemoteKlavidorApprover {
                     .iter()
                     .any(|f| f.as_str() == Some(second_key::FEATURE))
             });
-        if let Ok(mut known) = self.takes_second_key.lock() {
-            *known = Some(listed);
-        }
+        self.takes_second_key.store(listed, Ordering::Relaxed);
         listed
     }
 
@@ -1869,6 +1880,7 @@ mod tests {
     use rustls::NamedGroup;
     use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
     use rustls::pki_types::PrivateKeyDer;
+    use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// The key exchange the relay's client agrees on with a server that accepts `kx_groups`, after
@@ -2382,6 +2394,17 @@ mod tests {
 
     /// A server whose config lists `features` and which answers every renewal with new tokens.
     async fn renewal_server(features: Value) -> (String, Seen) {
+        scripted_server(vec![features], vec![]).await
+    }
+
+    /// A server that answers each config read with the next of `configs`, keeping the last, and refuses the first
+    /// renewals with `refusals`, each a status and a problem's slug, before it answers new tokens.
+    async fn scripted_server(
+        configs: Vec<Value>,
+        refusals: Vec<(u16, &'static str)>,
+    ) -> (String, Seen) {
+        let mut configs = VecDeque::from(configs);
+        let mut refusals = VecDeque::from(refusals);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -2407,15 +2430,23 @@ mod tests {
                 let mut body = vec![0u8; length.unwrap_or(0)];
                 sock.read_exact(&mut body).await.expect("body");
                 let line = head.lines().next().unwrap_or("").to_owned();
-                let answer = if line.starts_with("GET ") {
-                    json!({ "features": features }).to_string()
+                let (status, answer) = if line.starts_with("GET ") {
+                    let features = if configs.len() > 1 {
+                        configs.pop_front()
+                    } else {
+                        configs.front().cloned()
+                    };
+                    (200, json!({ "features": features }).to_string())
+                } else if let Some((status, slug)) = refusals.pop_front() {
+                    let problem = format!("urn:kemlock:problem:{slug}");
+                    (status, json!({ "type": problem }).to_string())
                 } else {
                     count += 1;
-                    json!({
+                    let tokens = json!({
                         "accessToken": format!("klv_ra_{count}"),
                         "refreshToken": format!("klv_rr_{}", B64U.encode([count; 32])),
-                    })
-                    .to_string()
+                    });
+                    (200, tokens.to_string())
                 };
                 log.lock().expect("log").push((
                     line,
@@ -2423,7 +2454,7 @@ mod tests {
                     String::from_utf8_lossy(&body).into_owned(),
                 ));
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
+                    "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{answer}",
                     answer.len()
                 );
                 let _ = sock.write_all(reply.as_bytes()).await;
@@ -2504,6 +2535,31 @@ mod tests {
 
         assert!(!renewals(&seen)[0].2.contains("deviceProof"));
         assert!(!second_key::path_for(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn a_claimed_runner_renews_at_once_and_only_until_it_is_enrolled() {
+        let (origin, seen) = renewal_server(json!(["device-proof-2"])).await;
+        let (p, _) = enrollable(&origin);
+        p.runner.enroll_second_key().await;
+        p.runner.enroll_second_key().await;
+
+        let renewals = renewals(&seen);
+        assert_eq!(renewals.len(), 1);
+        assert!(renewals[0].2.contains("deviceProof"));
+    }
+
+    #[tokio::test]
+    async fn a_config_that_listed_nothing_is_read_again() {
+        let listed = json!(["device-proof-2"]);
+        let (origin, seen) = scripted_server(vec![json!([]), listed], vec![]).await;
+        let (p, _) = enrollable(&origin);
+        p.runner.refresh_tokens().await.expect("refresh");
+        p.runner.refresh_tokens().await.expect("refresh again");
+
+        let renewals = renewals(&seen);
+        assert!(!renewals[0].2.contains("deviceProof"));
+        assert!(renewals[1].2.contains("deviceProof"));
     }
 
     #[test]

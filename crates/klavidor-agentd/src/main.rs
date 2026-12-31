@@ -103,6 +103,8 @@ async fn main() -> ExitCode {
                     state = %path.display(),
                     "starting klavidor-agentd in remote Klavidor Server mode"
                 );
+                let claimed = Arc::clone(&remote);
+                tokio::spawn(async move { claimed.enroll_second_key().await });
                 remote
             }
             Err(e) => {
