@@ -23,6 +23,18 @@ env:
   SERVER_REF: 4ce6fb2a6c329bd8cea25d4b48f76c3063f2d810
 
 jobs:
+  classical-crypto:
+    # P-256, Ed25519, X25519, RSA and ristretto255 only where .github/scripts/classical-crypto.txt
+    # says why.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node --test .github/scripts/check-classical-crypto.test.mjs
+      - run: node .github/scripts/check-classical-crypto.mjs
+
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 45

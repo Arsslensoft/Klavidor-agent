@@ -1,0 +1,5 @@
+# Files that may use P-256, Ed25519, X25519, RSA or ristretto255, for check-classical-crypto.mjs.
+# One entry a line: a path, then why. "Partner" names the post-quantum half used beside it; "Outside"
+# who needs the older algorithm. The protocols' code is kemlock-crypto's, in Klavidor-Server.
+
+crates/klavidor-agentd/src/remote.rs  Ed25519 device proofs (partner: ML-DSA-87); tests name X25519 (partner: ML-KEM-768).
