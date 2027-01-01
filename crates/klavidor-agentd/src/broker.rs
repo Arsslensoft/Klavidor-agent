@@ -1096,6 +1096,7 @@ fn build_pinned_client(
     addr: SocketAddr,
     tls_pins: Option<&[String]>,
 ) -> Result<reqwest::Client, IpcErrorBody> {
+    crate::install_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
