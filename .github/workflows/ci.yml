@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Klavidor-Server, pq/post-quantum (move to main once it is merged): the commit that holds kemlock-crypto's agent1 module.
-  SERVER_REF: c291ce3ffc1bf9af5a2796b2e554be3d99144bf8
+  # Klavidor-Server, main: the commit that holds kemlock-crypto's agent1 module.
+  SERVER_REF: 52862ec9a3092cf40e30a0fd18ab5e06aa6888ae
 
 jobs:
   classical-crypto:
